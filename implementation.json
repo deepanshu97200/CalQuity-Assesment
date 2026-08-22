@@ -1,0 +1,3373 @@
+{
+  "project": {
+    "name": "ParcelPilot Customer-Facing Support Chatbot",
+    "objective": "Build a customer-facing AI support chatbot for ParcelPilot that answers natural-language queries about support SLAs, cancellation fees, and service credits using a trust-ranked document retrieval system, enforces per-account data isolation, supports multi-step reasoning across 3 distinct agent tools, and gates state-changing actions behind explicit user confirmation.",
+    "scope": "Customer-facing chatbot only (Problem 2 - Trust and Reliability). Internal ops agent is explicitly out of scope.",
+    "source_documents": [
+      "CalQuity AI Engineer Job Description and AI Agent Assessment.docx",
+      "Architecture.md (v2)"
+    ],
+    "technology_stack": [
+      "Python 3.11+",
+      "FastAPI",
+      "LangChain AgentExecutor (ReAct)",
+      "Gemini 2.0 Flash (langchain-google-genai)",
+      "sentence-transformers (all-MiniLM-L6-v2)",
+      "ChromaDB (persistent local)",
+      "SQLite (via pandas + openpyxl ingest)",
+      "React (Vite)",
+      "Mock JWT (python-jose or PyJWT)",
+      "Render (backend hosting)",
+      "Vercel (frontend hosting)"
+    ],
+    "architecture_summary": "LangChain ReAct agent backed by Gemini 2.0 Flash with 3 tools: search_documents (vector retrieval + 5-step deterministic resolver), query_account_data (parameterized SQLite), and propose_action/execute_action (two-turn confirmation via FastAPI session state). Account isolation enforced at data layer. Deprecated and internal documents excluded at ingest. Confidence signals drive escalation vs direct answer."
+  },
+
+  "implementation_strategy": {
+    "approach": "Bottom-up: data layer first, then backend tools and agent, then API layer, then frontend, then integration. This ensures each layer is testable independently before wiring together.",
+    "principles": [
+      "Trust hierarchy enforced in code (deterministic resolver), never in LLM prompt",
+      "account_id always sourced from auth context, never from LLM output",
+      "Deprecated and internal documents excluded at ingest time, not at query time",
+      "Confirmation gate implemented via FastAPI session state (two-turn HTTP boundary)",
+      "Minimum viable implementation - no overengineering beyond what assessment requires",
+      "Each component independently testable before integration"
+    ],
+    "critical_dependencies": [
+      "XLSX ingest must complete before SQLite queries can be tested",
+      "PDF ingest must complete before vector search can be tested",
+      "Auth middleware must be implemented before any tool can be tested with account context",
+      "All 3 tools must be implemented before AgentExecutor can be composed",
+      "Backend API must be functional before frontend integration"
+    ],
+    "parallelization_strategy": "Phase 2 (data ingest) and Phase 3 (FastAPI skeleton) can run in parallel after Phase 1. Within Phase 4, Tool 1, Tool 2, and Tool 3 can be developed in parallel after the resolver is built. Frontend scaffolding (Phase 7) can begin in parallel with Phase 5 (agent integration)."
+  },
+
+  "phases": [
+    {
+      "phase_id": "PHASE-001",
+      "name": "Project Setup and Configuration",
+      "objective": "Initialize monorepo structure, install all dependencies, configure environment variables, and validate toolchain.",
+      "description": "Create the backend and frontend project directories, install Python and Node.js dependencies, set up .env for API keys, and validate that all tools (FastAPI, LangChain, Chroma, sentence-transformers, React) are importable and functional.",
+      "priority": "critical",
+      "dependencies": [],
+      "estimated_complexity": "low",
+      "tasks": ["TASK-001", "TASK-002", "TASK-003", "TASK-004", "TASK-005"],
+      "phase_completion_criteria": [
+        "Backend virtualenv created with all packages installed",
+        "Frontend Vite project created and dev server starts",
+        "GOOGLE_API_KEY loaded from .env and accessible in FastAPI",
+        "sentence-transformers model downloads successfully on first import",
+        "Project directory structure matches architecture layout"
+      ]
+    },
+    {
+      "phase_id": "PHASE-002",
+      "name": "Data Layer: Ingest and Storage",
+      "objective": "Load all source data into ChromaDB (documents) and SQLite (structured data) with correct metadata tagging.",
+      "description": "Run the XLSX ingest script to create SQLite tables, run the PDF ingest script to chunk and embed the 4 allowed documents into ChromaDB with full metadata. Validate both stores contain expected data.",
+      "priority": "critical",
+      "dependencies": ["PHASE-001"],
+      "estimated_complexity": "medium",
+      "tasks": ["TASK-006", "TASK-007", "TASK-008", "TASK-009"],
+      "phase_completion_criteria": [
+        "SQLite database contains accounts, orders, tickets, and actions tables with correct row counts",
+        "ChromaDB contains chunks from exactly 4 documents (01, 03, 05, 06) - not 02 or 04",
+        "Every chunk has required metadata fields: doc_id, doc_type, status, effective_date, account_id, section, topic_tags, source_priority",
+        "Northstar Agreement chunks tagged with account_id=ACCT-001",
+        "LumenWorks Agreement chunks tagged with account_id=ACCT-002",
+        "Policy and SOP chunks tagged with account_id=null"
+      ]
+    },
+    {
+      "phase_id": "PHASE-003",
+      "name": "FastAPI Backend Core",
+      "objective": "Set up the FastAPI application with CORS, auth middleware, and session state management.",
+      "description": "Create main FastAPI app, implement mock JWT generation and validation middleware, implement per-session state store (Python dict), and implement AccountContext dependency injection used by all tool functions.",
+      "priority": "critical",
+      "dependencies": ["PHASE-001"],
+      "estimated_complexity": "medium",
+      "tasks": ["TASK-010", "TASK-011", "TASK-012", "TASK-013"],
+      "phase_completion_criteria": [
+        "FastAPI app starts on uvicorn without errors",
+        "POST /api/auth/login returns a valid JWT for ACCT-001 and ACCT-002",
+        "Protected endpoints reject requests without Authorization header",
+        "AccountContext correctly decoded and available in request state",
+        "Session store creates and retrieves session state by session_id",
+        "CORS configured to allow frontend origin"
+      ]
+    },
+    {
+      "phase_id": "PHASE-004",
+      "name": "Agent Tools and Deterministic Resolver",
+      "objective": "Implement all 3 agent tools and the 5-step deterministic resolver that enforces source trust hierarchy.",
+      "description": "Build the resolver pipeline (status filter, temporal filter, account override, conflict detection, result packaging) and wire it into search_documents. Build query_account_data with parameterized SQL and hardcoded account_id from context. Build propose_action and execute_action with session state integration.",
+      "priority": "critical",
+      "dependencies": ["PHASE-002", "PHASE-003"],
+      "estimated_complexity": "high",
+      "tasks": ["TASK-014", "TASK-015", "TASK-016", "TASK-017", "TASK-018"],
+      "phase_completion_criteria": [
+        "Resolver correctly drops deprecated and internal doc chunks",
+        "Resolver correctly promotes ACCT-001 agreement chunks over general SOP for Northstar queries",
+        "Resolver returns confidence=uncertain when no valid chunks remain",
+        "search_documents returns confident result for Northstar cancellation query",
+        "query_account_data returns ORD-1001 details only when session is ACCT-001",
+        "query_account_data rejects attempts to query ACCT-002 data from ACCT-001 session",
+        "propose_action writes to session state and returns action proposal",
+        "execute_action only succeeds when pending action exists in session state",
+        "execute_action writes record to SQLite actions table"
+      ]
+    },
+    {
+      "phase_id": "PHASE-005",
+      "name": "LangChain Agent Integration",
+      "objective": "Wire all tools into LangChain AgentExecutor with Gemini 2.0 Flash and implement the system prompt injection pattern.",
+      "description": "Create the LangChain agent with Gemini 2.0 Flash, register all tools, implement the dynamic system prompt builder that injects account_ctx and pending_action state, and implement the per-turn agent invocation wrapper used by the chat API endpoint.",
+      "priority": "critical",
+      "dependencies": ["PHASE-004"],
+      "estimated_complexity": "high",
+      "tasks": ["TASK-019", "TASK-020", "TASK-021"],
+      "phase_completion_criteria": [
+        "AgentExecutor initialized with all 3 tools and Gemini 2.0 Flash",
+        "System prompt includes account_id, customer_name, plan on every turn",
+        "System prompt includes pending_action details when awaiting_confirmation=True",
+        "Multi-step query (ORD-1001 cancellation) correctly calls query_account_data then search_documents",
+        "Agent returns confident answer citing Northstar Agreement for ORD-1001",
+        "Agent proposes escalation when resolver returns uncertain",
+        "Agent calls execute_action when system prompt contains confirmed pending action"
+      ]
+    },
+    {
+      "phase_id": "PHASE-006",
+      "name": "API Layer",
+      "objective": "Expose all backend functionality through REST API endpoints consumed by the React frontend.",
+      "description": "Implement POST /api/auth/login, POST /api/chat, POST /api/actions/{action_id}/confirm, POST /api/actions/{action_id}/cancel with proper request validation, error handling, and response schemas.",
+      "priority": "critical",
+      "dependencies": ["PHASE-005"],
+      "estimated_complexity": "medium",
+      "tasks": ["TASK-022", "TASK-023", "TASK-024", "TASK-025"],
+      "phase_completion_criteria": [
+        "All endpoints return correct HTTP status codes",
+        "POST /api/chat returns assistant message with tool_calls array",
+        "POST /api/chat returns show_confirmation_card=true when propose_action was called",
+        "POST /api/actions/{action_id}/confirm executes the pending action",
+        "POST /api/actions/{action_id}/cancel clears session pending action",
+        "All endpoints validate input and return 422 on bad input",
+        "401 returned for missing or invalid JWT",
+        "Cross-account data access returns 403 or empty filtered result"
+      ]
+    },
+    {
+      "phase_id": "PHASE-007",
+      "name": "React Frontend",
+      "objective": "Build the chat UI with account selector, message list with tool badges, and confirmation card.",
+      "description": "Create a functional React app with account login selector, chat window showing messages and tool call badges, confirmation card component for propose_action responses, and message input. Integrate with all backend API endpoints.",
+      "priority": "critical",
+      "dependencies": ["PHASE-006"],
+      "estimated_complexity": "medium",
+      "tasks": ["TASK-026", "TASK-027", "TASK-028", "TASK-029", "TASK-030", "TASK-031", "TASK-032", "TASK-033", "TASK-034"],
+      "phase_completion_criteria": [
+        "Login selector shows Northstar and LumenWorks options",
+        "Selected account name shown in header",
+        "Messages display with correct user/assistant alignment",
+        "Tool call badges appear on assistant messages showing which tools fired",
+        "Confirmation card appears when backend returns show_confirmation_card=true",
+        "Confirm button triggers POST /api/actions/{id}/confirm",
+        "Cancel button triggers POST /api/actions/{id}/cancel",
+        "Message input disabled while request is in flight",
+        "Loading indicator shown during API calls"
+      ]
+    },
+    {
+      "phase_id": "PHASE-008",
+      "name": "Testing and Scenario Validation",
+      "objective": "Validate all trust/resolver scenarios from the real dataset and verify multi-step flows end-to-end.",
+      "description": "Run the key trust trap scenarios using the actual test data from the xlsx. Verify correct answers for each case. Run unit tests on resolver. Validate access control cannot be bypassed.",
+      "priority": "high",
+      "dependencies": ["PHASE-007"],
+      "estimated_complexity": "medium",
+      "tasks": ["TASK-035", "TASK-036", "TASK-037", "TASK-038", "TASK-039"],
+      "phase_completion_criteria": [
+        "All 9 key scenarios from Section 16 of Architecture.md return correct answers",
+        "TKT-450 historical ticket trap: system cites Agreement not ticket",
+        "ORD-2002 LumenWorks credit: system says INR 300 not default INR 500",
+        "Resolver unit tests pass with 100% coverage of 5 steps",
+        "Cross-account query attempt returns no data from other account",
+        "Multi-step ORD-1001 flow completes correctly end-to-end in UI"
+      ]
+    },
+    {
+      "phase_id": "PHASE-009",
+      "name": "Deployment and Final Delivery",
+      "objective": "Deploy backend to Render and frontend to Vercel, validate hosted URLs, and prepare submission materials.",
+      "description": "Configure Render deployment for FastAPI backend with persistent ChromaDB volume, deploy React frontend to Vercel, validate the full hosted application, and prepare README with run instructions.",
+      "priority": "high",
+      "dependencies": ["PHASE-008"],
+      "estimated_complexity": "low",
+      "tasks": ["TASK-040", "TASK-041", "TASK-042"],
+      "phase_completion_criteria": [
+        "Backend accessible at public Render URL",
+        "Frontend accessible at public Vercel URL",
+        "Full multi-step scenario works on hosted URLs",
+        "README contains local run instructions",
+        "Environment variables documented (GOOGLE_API_KEY, JWT_SECRET)",
+        "Hosted link ready for submission"
+      ]
+    }
+  ],
+
+  "tasks": [
+    {
+      "task_id": "TASK-001",
+      "name": "Initialize Repository and Directory Structure",
+      "description": "Create the monorepo with backend/ and frontend/ directories. Define the folder structure for backend modules.",
+      "objective": "Establish the project skeleton that all subsequent tasks build on.",
+      "type": "setup",
+      "priority": "critical",
+      "requirements": ["REQ-001"],
+      "architecture_components": ["COMP-001"],
+      "dependencies": [],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-001-01",
+          "name": "Create top-level directory structure",
+          "description": "Create the project root with backend/, frontend/, data/, and scripts/ directories",
+          "action": "mkdir -p backend/{app/{tools,agent,db,auth,api,models},scripts,tests} frontend/src data",
+          "dependencies": [],
+          "implementation_details": [
+            "backend/app/tools/ - contains search_documents.py, query_account_data.py, action_tools.py",
+            "backend/app/agent/ - contains agent.py (AgentExecutor factory) and prompt.py (system prompt builder)",
+            "backend/app/db/ - contains sqlite_db.py (SQLite connection) and chroma_db.py (Chroma client)",
+            "backend/app/auth/ - contains jwt_utils.py and middleware.py",
+            "backend/app/api/ - contains routes for chat, auth, actions",
+            "backend/app/models/ - contains Pydantic request/response models and TypedDicts",
+            "backend/scripts/ - contains ingest_pdfs.py and ingest_xlsx.py",
+            "data/ - place the 6 PDFs and xlsx here for ingest scripts"
+          ],
+          "validation": ["Directory tree exists as specified"],
+          "done_when": "All directories created, no files yet"
+        },
+        {
+          "subtask_id": "SUBTASK-001-02",
+          "name": "Create backend configuration files",
+          "description": "Create pyproject.toml or requirements.txt, .env.example, .gitignore",
+          "action": "Create requirements.txt and .env.example with all required variables",
+          "dependencies": ["SUBTASK-001-01"],
+          "implementation_details": [
+            ".env.example should document: GOOGLE_API_KEY, JWT_SECRET, CHROMA_PERSIST_DIR, SQLITE_DB_PATH, SNAPSHOT_TIME",
+            ".gitignore must exclude: .env, *.db, .chromadb/, __pycache__/, .venv/",
+            "requirements.txt entries: fastapi, uvicorn, langchain, langchain-google-genai, langchain-community, chromadb, sentence-transformers, pandas, openpyxl, python-jose[cryptography], pydantic"
+          ],
+          "validation": [".env.example exists and contains all required keys"],
+          "done_when": ".env.example and requirements.txt created"
+        }
+      ],
+      "inputs": ["Assessment requirements", "Architecture.md"],
+      "outputs": ["Project directory structure", ".env.example", "requirements.txt"],
+      "implementation_notes": ["Copy the 4 PDFs and xlsx into data/ at this stage"],
+      "validation": ["Directory structure matches architecture module layout"],
+      "acceptance_criteria": ["All directories exist", "Configuration files present"],
+      "definition_of_done": ["Repository initialized, directory structure created, config files present"]
+    },
+    {
+      "task_id": "TASK-002",
+      "name": "Install Backend Python Dependencies",
+      "description": "Create Python virtual environment and install all backend packages.",
+      "objective": "Ensure all backend packages are installed and importable.",
+      "type": "setup",
+      "priority": "critical",
+      "requirements": ["REQ-001"],
+      "architecture_components": ["COMP-001", "COMP-004"],
+      "dependencies": ["TASK-001"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-002-01",
+          "name": "Create Python virtual environment",
+          "description": "Create and activate a Python 3.11+ virtual environment",
+          "action": "python -m venv .venv && source .venv/bin/activate (or .venv\\Scripts\\activate on Windows)",
+          "dependencies": [],
+          "implementation_details": ["Use Python 3.11 or higher"],
+          "validation": ["python --version shows 3.11+"],
+          "done_when": "Virtual environment active"
+        },
+        {
+          "subtask_id": "SUBTASK-002-02",
+          "name": "Install all dependencies",
+          "description": "pip install all packages from requirements.txt",
+          "action": "pip install -r requirements.txt",
+          "dependencies": ["SUBTASK-002-01"],
+          "implementation_details": [
+            "Key packages: fastapi uvicorn[standard] langchain langchain-google-genai langchain-community chromadb sentence-transformers pandas openpyxl python-jose[cryptography] pydantic python-dotenv",
+            "sentence-transformers will download all-MiniLM-L6-v2 on first use (~80MB)"
+          ],
+          "validation": ["import fastapi, langchain, chromadb, sentence_transformers all succeed"],
+          "done_when": "All imports succeed in a test Python session"
+        },
+        {
+          "subtask_id": "SUBTASK-002-03",
+          "name": "Validate Gemini API connectivity",
+          "description": "Test that GOOGLE_API_KEY works with a minimal Gemini call",
+          "action": "Write a 3-line test script that initializes ChatGoogleGenerativeAI and sends a test message",
+          "dependencies": ["SUBTASK-002-02"],
+          "implementation_details": [
+            "from langchain_google_genai import ChatGoogleGenerativeAI",
+            "llm = ChatGoogleGenerativeAI(model='gemini-2.0-flash')",
+            "print(llm.invoke('Say hi'))"
+          ],
+          "validation": ["Script returns a response without error"],
+          "done_when": "Gemini API call succeeds"
+        }
+      ],
+      "inputs": ["requirements.txt"],
+      "outputs": ["Installed Python environment"],
+      "implementation_notes": [],
+      "validation": ["All packages importable", "Gemini API key valid"],
+      "acceptance_criteria": ["pip install completes without errors", "Gemini test call succeeds"],
+      "definition_of_done": ["All backend dependencies installed and validated"]
+    },
+    {
+      "task_id": "TASK-003",
+      "name": "Initialize React Frontend Project",
+      "description": "Create React frontend using Vite and install UI dependencies.",
+      "objective": "Set up the frontend scaffold that will host the chat UI.",
+      "type": "setup",
+      "priority": "critical",
+      "requirements": ["REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-001"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-002"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-003-01",
+          "name": "Create Vite React project",
+          "description": "Scaffold a new React app using Vite",
+          "action": "cd frontend && npm create vite@latest . -- --template react",
+          "dependencies": [],
+          "implementation_details": ["Use Vite with React template (not TypeScript for simplicity unless preferred)"],
+          "validation": ["npm run dev starts without errors"],
+          "done_when": "Vite dev server starts and shows default page"
+        },
+        {
+          "subtask_id": "SUBTASK-003-02",
+          "name": "Install frontend dependencies",
+          "description": "Install axios for HTTP requests and any styling library",
+          "action": "npm install axios",
+          "dependencies": ["SUBTASK-003-01"],
+          "implementation_details": ["axios for API calls", "No CSS framework needed - use plain CSS as per architecture"],
+          "validation": ["import axios from 'axios' works"],
+          "done_when": "Dependencies installed"
+        },
+        {
+          "subtask_id": "SUBTASK-003-03",
+          "name": "Configure frontend environment",
+          "description": "Create .env.local with backend URL",
+          "action": "Create frontend/.env.local with VITE_API_BASE_URL=http://localhost:8000",
+          "dependencies": ["SUBTASK-003-01"],
+          "implementation_details": ["For production, this will point to the Render URL"],
+          "validation": ["import.meta.env.VITE_API_BASE_URL resolves in component"],
+          "done_when": ".env.local created"
+        }
+      ],
+      "inputs": ["Node.js runtime"],
+      "outputs": ["Vite React project scaffold"],
+      "implementation_notes": [],
+      "validation": ["npm run dev serves app on localhost:5173"],
+      "acceptance_criteria": ["Frontend dev server starts", "axios installed"],
+      "definition_of_done": ["React app scaffolded and running"]
+    },
+    {
+      "task_id": "TASK-004",
+      "name": "Backend Environment and Configuration Module",
+      "description": "Create a centralized config.py that loads all environment variables and constants.",
+      "objective": "Single source of truth for all configuration values used across the backend.",
+      "type": "setup",
+      "priority": "critical",
+      "requirements": ["REQ-003"],
+      "architecture_components": ["COMP-001"],
+      "dependencies": ["TASK-001"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-002"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-004-01",
+          "name": "Create config.py module",
+          "description": "Load all env vars and define constants",
+          "action": "Create backend/app/config.py with all settings",
+          "dependencies": [],
+          "implementation_details": [
+            "GOOGLE_API_KEY = os.getenv('GOOGLE_API_KEY')",
+            "JWT_SECRET = os.getenv('JWT_SECRET', 'dev-secret')",
+            "CHROMA_PERSIST_DIR = os.getenv('CHROMA_PERSIST_DIR', './.chromadb')",
+            "SQLITE_DB_PATH = os.getenv('SQLITE_DB_PATH', './data/parcelpilot.db')",
+            "SNAPSHOT_TIME = datetime(2026, 8, 16, 11, 0, 0) - hardcoded from xlsx README",
+            "EMBEDDING_MODEL = 'all-MiniLM-L6-v2'",
+            "GEMINI_MODEL = 'gemini-2.0-flash'",
+            "CHROMA_TOP_K = 8",
+            "MOCK_ACCOUNTS dict: ACCT-001 -> {name: Northstar Logistics, plan: Enterprise}, ACCT-002 -> {name: LumenWorks, plan: Growth}"
+          ],
+          "validation": ["from app.config import SNAPSHOT_TIME works"],
+          "done_when": "config.py importable with all constants defined"
+        }
+      ],
+      "inputs": [".env.example"],
+      "outputs": ["backend/app/config.py"],
+      "implementation_notes": ["SNAPSHOT_TIME is 2026-08-16 11:00:00 IST per xlsx README"],
+      "validation": ["All config values accessible from config module"],
+      "acceptance_criteria": ["config.py imports without error", "SNAPSHOT_TIME is datetime(2026,8,16,11,0,0)"],
+      "definition_of_done": ["config.py created with all constants"]
+    },
+    {
+      "task_id": "TASK-005",
+      "name": "Backend App Scaffold (main.py)",
+      "description": "Create the FastAPI application instance with CORS middleware and startup lifespan.",
+      "objective": "Running FastAPI app that can be extended with routes.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-001"],
+      "architecture_components": ["COMP-001"],
+      "dependencies": ["TASK-004"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-005-01",
+          "name": "Create main.py with FastAPI instance",
+          "description": "Create the FastAPI app with CORS and lifespan hook for DB initialization",
+          "action": "Create backend/app/main.py",
+          "dependencies": [],
+          "implementation_details": [
+            "from fastapi import FastAPI",
+            "from fastapi.middleware.cors import CORSMiddleware",
+            "Configure CORS: allow_origins=['http://localhost:5173', 'https://*.vercel.app'], allow_methods=['*'], allow_headers=['*']",
+            "lifespan context manager: call init_sqlite_db() and warm_chroma() on startup",
+            "Include routers: auth_router, chat_router, actions_router"
+          ],
+          "validation": ["uvicorn app.main:app --reload starts without errors"],
+          "done_when": "FastAPI app starts on port 8000"
+        }
+      ],
+      "inputs": ["config.py"],
+      "outputs": ["backend/app/main.py"],
+      "implementation_notes": [],
+      "validation": ["GET / returns 200", "CORS headers present in response"],
+      "acceptance_criteria": ["uvicorn starts without import errors"],
+      "definition_of_done": ["FastAPI app running on localhost:8000"]
+    },
+    {
+      "task_id": "TASK-006",
+      "name": "XLSX Ingest Script (SQLite Loader)",
+      "description": "Create a script that reads ParcelPilot_Assessment_Data.xlsx and loads accounts, orders, tickets into SQLite. Also creates the empty actions table.",
+      "objective": "Populate SQLite with all structured data needed by query_account_data tool.",
+      "type": "database",
+      "priority": "critical",
+      "requirements": ["REQ-005"],
+      "architecture_components": ["COMP-010", "COMP-012"],
+      "dependencies": ["TASK-004"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-007"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-006-01",
+          "name": "Create SQLite connection module",
+          "description": "Create backend/app/db/sqlite_db.py with connection factory and init function",
+          "action": "Create sqlite_db.py with get_connection() and init_db() functions",
+          "dependencies": [],
+          "implementation_details": [
+            "Use sqlite3 from standard library",
+            "get_connection() returns connection to SQLITE_DB_PATH from config",
+            "init_db() creates tables if not exist: accounts, orders, tickets, actions"
+          ],
+          "validation": ["init_db() runs without error on empty DB"],
+          "done_when": "sqlite_db.py importable and init_db works"
+        },
+        {
+          "subtask_id": "SUBTASK-006-02",
+          "name": "Create SQLite table schema DDL",
+          "description": "Define CREATE TABLE statements for all 4 tables",
+          "action": "Write DDL in init_db() function",
+          "dependencies": ["SUBTASK-006-01"],
+          "implementation_details": [
+            "accounts: account_id TEXT PK, account_name TEXT, plan TEXT, status TEXT, csm TEXT, contract_file TEXT, premium_support INTEGER, notes TEXT",
+            "orders: order_id TEXT PK, account_id TEXT FK, carrier TEXT, status TEXT, booked_at TEXT, pickup_window_start TEXT, pickup_window_end TEXT, pickup_actual_at TEXT, shipment_fee_inr REAL, carrier_fault INTEGER, customer_fault INTEGER, cancellation_requested_at TEXT, notes TEXT",
+            "tickets: ticket_id TEXT PK, account_id TEXT FK, created_at TEXT, status TEXT, subject TEXT, description TEXT, channel TEXT, assigned_to TEXT, last_customer_message_at TEXT, historical_resolution TEXT",
+            "actions: action_id TEXT PK, account_id TEXT, type TEXT, payload TEXT, status TEXT, created_at TEXT, session_id TEXT"
+          ],
+          "validation": ["All 4 tables created successfully"],
+          "done_when": "DDL executes without error"
+        },
+        {
+          "subtask_id": "SUBTASK-006-03",
+          "name": "Create XLSX ingest script",
+          "description": "Read xlsx with pandas and INSERT into SQLite tables",
+          "action": "Create backend/scripts/ingest_xlsx.py",
+          "dependencies": ["SUBTASK-006-02"],
+          "implementation_details": [
+            "Use pandas.read_excel() with sheet_name='accounts', 'orders', 'tickets'",
+            "Skip README sheet",
+            "For each sheet, use df.to_sql(table_name, con, if_exists='replace', index=False)",
+            "Handle NaN values: replace with None before insert",
+            "Print row counts after insert for validation",
+            "Run init_db() before loading data"
+          ],
+          "validation": ["accounts: 4 rows, orders: 6 rows, tickets: 7 rows"],
+          "done_when": "Script runs and prints correct row counts"
+        }
+      ],
+      "inputs": ["ParcelPilot_Assessment_Data.xlsx"],
+      "outputs": ["parcelpilot.db with accounts, orders, tickets, actions tables"],
+      "implementation_notes": ["Historical ticket resolutions in tickets.historical_resolution are unreliable - this is intentional"],
+      "validation": ["SELECT COUNT(*) FROM accounts returns 4", "SELECT COUNT(*) FROM orders returns 6"],
+      "acceptance_criteria": ["All xlsx rows loaded into correct SQLite tables", "Actions table created empty"],
+      "definition_of_done": ["SQLite database populated and queryable"]
+    },
+    {
+      "task_id": "TASK-007",
+      "name": "PDF Ingest Script (ChromaDB Loader)",
+      "description": "Create a script that chunks the 4 allowed PDFs, embeds them with all-MiniLM-L6-v2, and stores them in ChromaDB with full metadata.",
+      "objective": "Populate ChromaDB with correctly tagged, correctly filtered document chunks.",
+      "type": "database",
+      "priority": "critical",
+      "requirements": ["REQ-004"],
+      "architecture_components": ["COMP-009", "COMP-011"],
+      "dependencies": ["TASK-004"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-006"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-007-01",
+          "name": "Define document manifest",
+          "description": "Hardcode the list of documents to ingest with their metadata",
+          "action": "Create DOCUMENT_MANIFEST list in ingest_pdfs.py",
+          "dependencies": [],
+          "implementation_details": [
+            "Each entry: {filename, doc_id, doc_type, status, effective_date, supersedes, account_id, source_priority}",
+            "01_Support_Policy_v3_CURRENT.pdf: status=current, effective_date=2026-05-01, supersedes=02_support_policy_v2, account_id=null, source_priority=2",
+            "02_Support_Policy_v2_DEPRECATED.pdf: EXCLUDED - do not include in manifest",
+            "03_Cancellation_and_Service_Credit_SOP_v4.pdf: status=current, effective_date=2026-06-15, account_id=null, source_priority=2",
+            "04_Product_Operations_Guide_and_Known_Issues.pdf: EXCLUDED - do not include in manifest",
+            "05_Northstar_Logistics_Enterprise_Agreement.pdf: status=active, effective_date=2026-01-01, expiry_date=2026-12-31, account_id=ACCT-001, source_priority=1",
+            "06_LumenWorks_Service_Agreement.pdf: status=active, effective_date=2026-03-01, expiry_date=2027-02-28, account_id=ACCT-002, source_priority=1"
+          ],
+          "validation": ["Manifest contains exactly 4 documents"],
+          "done_when": "DOCUMENT_MANIFEST defined with 4 entries"
+        },
+        {
+          "subtask_id": "SUBTASK-007-02",
+          "name": "Implement PDF text extraction",
+          "description": "Extract text from each PDF using pdfplumber or pypdf",
+          "action": "Add PDF reading function to ingest_pdfs.py",
+          "dependencies": ["SUBTASK-007-01"],
+          "implementation_details": [
+            "Use pypdf (pip install pypdf) for text extraction",
+            "Extract text page by page",
+            "Track page numbers for section metadata"
+          ],
+          "validation": ["Text extracted from each PDF is non-empty"],
+          "done_when": "All 4 PDFs produce non-empty text"
+        },
+        {
+          "subtask_id": "SUBTASK-007-03",
+          "name": "Implement section-aware chunking",
+          "description": "Split text into chunks at section/bullet boundaries, approximately 400 tokens each",
+          "action": "Create chunk_text() function in ingest_pdfs.py",
+          "dependencies": ["SUBTASK-007-02"],
+          "implementation_details": [
+            "Use LangChain RecursiveCharacterTextSplitter with chunk_size=1500 (chars, approx 400 tokens), chunk_overlap=200",
+            "Split separators: ['\\n\\n', '\\n', '. '] to prefer paragraph boundaries",
+            "Each chunk also gets section label extracted from the nearest preceding heading (lines starting with digits or 'SECTION')"
+          ],
+          "validation": ["No chunk exceeds 2000 characters"],
+          "done_when": "Chunking function produces properly sized chunks"
+        },
+        {
+          "subtask_id": "SUBTASK-007-04",
+          "name": "Assign topic_tags to each chunk",
+          "description": "Apply keyword-based topic_tags to each chunk for resolver conflict detection",
+          "action": "Create assign_topic_tags() function",
+          "dependencies": ["SUBTASK-007-03"],
+          "implementation_details": [
+            "Topic tag mapping based on keywords present in chunk text:",
+            "support_sla: keywords ['P1', 'P2', 'P3', 'response target', 'SLA', 'support']",
+            "cancellation: keywords ['cancel', 'cancellation', 'BOOKED', 'PICKED_UP']",
+            "cancellation_fee: keywords ['fee', 'INR 250', 'no fee', 'waive']",
+            "service_credit: keywords ['service credit', 'credit', 'failed pickup', 'pickup window']",
+            "Assign all matching tags to the chunk metadata"
+          ],
+          "validation": ["Northstar cancellation chunk has topic_tag: cancellation_fee"],
+          "done_when": "Topic tags assigned to all chunks"
+        },
+        {
+          "subtask_id": "SUBTASK-007-05",
+          "name": "Initialize ChromaDB and embed chunks",
+          "description": "Create ChromaDB collection and embed all chunks using sentence-transformers",
+          "action": "Create chroma_db.py and complete ingest_pdfs.py",
+          "dependencies": ["SUBTASK-007-04"],
+          "implementation_details": [
+            "In backend/app/db/chroma_db.py: create get_chroma_client() and get_collection() functions",
+            "Use chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)",
+            "Collection name: 'parcelpilot_docs'",
+            "Use HuggingFaceEmbeddings(model_name='all-MiniLM-L6-v2') from langchain_community.embeddings",
+            "In ingest_pdfs.py: for each doc in manifest, extract, chunk, tag, then add to collection",
+            "Chroma add(): documents=chunk_texts, embeddings=embeddings, metadatas=chunk_metadatas, ids=generated_ids",
+            "generated_ids: f'{doc_id}_chunk_{i:04d}'"
+          ],
+          "validation": ["collection.count() returns expected number of chunks (estimate: 20-40 total)"],
+          "done_when": "ChromaDB populated with chunks from 4 documents"
+        }
+      ],
+      "inputs": ["4 PDF files from data/"],
+      "outputs": [".chromadb/ persistent directory with parcelpilot_docs collection"],
+      "implementation_notes": [
+        "DO NOT ingest 02_Support_Policy_v2_DEPRECATED.pdf",
+        "DO NOT ingest 04_Product_Operations_Guide_and_Known_Issues.pdf",
+        "account_id=null stored as empty string in Chroma metadata (Chroma does not support null)"
+      ],
+      "validation": [
+        "collection.count() > 0",
+        "Query for 'cancellation fee northstar' returns chunks with account_id=ACCT-001",
+        "No chunks with doc_id containing '02_support_policy_v2' or '04_product'"
+      ],
+      "acceptance_criteria": ["4 documents ingested", "Metadata complete on all chunks", "Deprecated docs excluded"],
+      "definition_of_done": ["ChromaDB populated, validated, persistent"]
+    },
+    {
+      "task_id": "TASK-008",
+      "name": "ChromaDB Client Module",
+      "description": "Create the shared ChromaDB client module used by the search_documents tool.",
+      "objective": "Singleton Chroma client and collection reference shared across tool calls.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-004"],
+      "architecture_components": ["COMP-009"],
+      "dependencies": ["TASK-007"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-008-01",
+          "name": "Finalize chroma_db.py with singleton client",
+          "description": "Ensure ChromaDB client is initialized once and reused",
+          "action": "Add module-level singleton pattern to chroma_db.py",
+          "dependencies": [],
+          "implementation_details": [
+            "_client = None",
+            "_collection = None",
+            "def get_collection(): lazily initialize and return collection",
+            "This avoids re-initializing the embedding model on every request"
+          ],
+          "validation": ["Calling get_collection() twice returns same object reference"],
+          "done_when": "Singleton client works correctly"
+        }
+      ],
+      "inputs": ["CHROMA_PERSIST_DIR from config"],
+      "outputs": ["backend/app/db/chroma_db.py"],
+      "implementation_notes": [],
+      "validation": ["Collection accessible after ingest"],
+      "acceptance_criteria": ["get_collection() returns collection with count > 0"],
+      "definition_of_done": ["Chroma client module ready"]
+    },
+    {
+      "task_id": "TASK-009",
+      "name": "Run and Validate Ingest Scripts",
+      "description": "Execute both ingest scripts and verify data integrity.",
+      "objective": "Confirm both data stores are correctly populated before building tools.",
+      "type": "database",
+      "priority": "critical",
+      "requirements": ["REQ-004", "REQ-005"],
+      "architecture_components": ["COMP-009", "COMP-010"],
+      "dependencies": ["TASK-006", "TASK-007"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-009-01",
+          "name": "Run ingest_xlsx.py",
+          "description": "Execute and validate SQLite ingest",
+          "action": "python backend/scripts/ingest_xlsx.py",
+          "dependencies": [],
+          "implementation_details": ["Check output shows: accounts=4, orders=6, tickets=7"],
+          "validation": ["Row counts match expected values"],
+          "done_when": "SQLite populated with correct data"
+        },
+        {
+          "subtask_id": "SUBTASK-009-02",
+          "name": "Run ingest_pdfs.py",
+          "description": "Execute and validate ChromaDB ingest",
+          "action": "python backend/scripts/ingest_pdfs.py",
+          "dependencies": [],
+          "implementation_details": [
+            "Check total chunk count is reasonable (likely 20-50 chunks)",
+            "Verify no chunks from deprecated or ops docs"
+          ],
+          "validation": ["ChromaDB collection count > 0 and < 200"],
+          "done_when": "ChromaDB populated"
+        },
+        {
+          "subtask_id": "SUBTASK-009-03",
+          "name": "Run spot-check validation queries",
+          "description": "Manually query both stores to verify data correctness",
+          "action": "Write and run a validation script",
+          "dependencies": ["SUBTASK-009-01", "SUBTASK-009-02"],
+          "implementation_details": [
+            "SQLite: SELECT * FROM orders WHERE order_id='ORD-1001' -> should return ACCT-001 BOOKED",
+            "Chroma: query for 'cancellation fee northstar' -> should return account_id=ACCT-001 chunks",
+            "Chroma: verify no chunk has doc_id containing 'support_policy_v2' (deprecated)"
+          ],
+          "validation": ["Both spot checks pass"],
+          "done_when": "Validation script runs and all checks pass"
+        }
+      ],
+      "inputs": ["ingest_xlsx.py", "ingest_pdfs.py", "data files"],
+      "outputs": ["Validated SQLite DB", "Validated ChromaDB"],
+      "implementation_notes": [],
+      "validation": ["Data integrity confirmed for key records"],
+      "acceptance_criteria": ["All spot checks pass", "No deprecated content in Chroma"],
+      "definition_of_done": ["Both data stores populated and validated"]
+    },
+    {
+      "task_id": "TASK-010",
+      "name": "FastAPI Application Setup",
+      "description": "Complete main.py with CORS, lifespan, and router registration.",
+      "objective": "Running FastAPI server ready to receive requests.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-001"],
+      "architecture_components": ["COMP-001"],
+      "dependencies": ["TASK-005", "TASK-009"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-010-01",
+          "name": "Add lifespan startup handler",
+          "description": "Initialize SQLite schema and warm up Chroma client on app startup",
+          "action": "Update main.py with @asynccontextmanager lifespan function",
+          "dependencies": [],
+          "implementation_details": [
+            "On startup: call init_db() to ensure tables exist, call get_collection() to warm Chroma client",
+            "Log startup completion",
+            "If ChromaDB has 0 chunks, log a warning to run ingest_pdfs.py"
+          ],
+          "validation": ["Startup logs show successful initialization"],
+          "done_when": "App starts and logs show DB ready"
+        }
+      ],
+      "inputs": ["main.py skeleton", "sqlite_db.py", "chroma_db.py"],
+      "outputs": ["Complete main.py"],
+      "implementation_notes": [],
+      "validation": ["uvicorn starts, logs show DB initialization messages"],
+      "acceptance_criteria": ["App starts and GET /health returns 200"],
+      "definition_of_done": ["FastAPI running with DB connections established"]
+    },
+    {
+      "task_id": "TASK-011",
+      "name": "Mock JWT Authentication",
+      "description": "Implement mock JWT token generation for the 2 demo accounts and JWT validation middleware.",
+      "objective": "Auth layer that issues and validates tokens with account_id claims, enforced on all protected routes.",
+      "type": "security",
+      "priority": "critical",
+      "requirements": ["REQ-003"],
+      "architecture_components": ["COMP-002", "COMP-014"],
+      "dependencies": ["TASK-010"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-011-01",
+          "name": "Create JWT utility module",
+          "description": "Token creation and validation functions using python-jose",
+          "action": "Create backend/app/auth/jwt_utils.py",
+          "dependencies": [],
+          "implementation_details": [
+            "from jose import jwt, JWTError",
+            "ALGORITHM = 'HS256'",
+            "create_token(account_id, customer_name, plan) -> token string",
+            "decode_token(token) -> dict with account_id, customer_name, plan",
+            "Token expiry: 24 hours (sufficient for demo)",
+            "JWT_SECRET from config"
+          ],
+          "validation": ["create_token then decode_token roundtrip returns same account_id"],
+          "done_when": "JWT roundtrip works correctly"
+        },
+        {
+          "subtask_id": "SUBTASK-011-02",
+          "name": "Create AccountContext model",
+          "description": "Pydantic model for the decoded account context",
+          "action": "Create AccountContext in backend/app/models/auth.py",
+          "dependencies": [],
+          "implementation_details": [
+            "class AccountContext(BaseModel): account_id: str, customer_name: str, plan: str",
+            "This is injected by dependency into all protected route handlers and tool functions"
+          ],
+          "validation": ["AccountContext(account_id='ACCT-001', customer_name='Northstar Logistics', plan='Enterprise') instantiates correctly"],
+          "done_when": "AccountContext model defined"
+        },
+        {
+          "subtask_id": "SUBTASK-011-03",
+          "name": "Create auth dependency injection function",
+          "description": "FastAPI Depends function that extracts AccountContext from Authorization header",
+          "action": "Create get_account_ctx() in backend/app/auth/middleware.py",
+          "dependencies": ["SUBTASK-011-01", "SUBTASK-011-02"],
+          "implementation_details": [
+            "get_account_ctx(authorization: str = Header(None)) -> AccountContext",
+            "If authorization is None: raise HTTPException(401, 'Missing Authorization header')",
+            "Extract token from 'Bearer {token}'",
+            "Decode with decode_token()",
+            "If JWTError: raise HTTPException(401, 'Invalid token')",
+            "Return AccountContext(**decoded)"
+          ],
+          "validation": ["Injecting valid JWT returns correct AccountContext", "Missing JWT raises 401"],
+          "done_when": "get_account_ctx works as FastAPI Depends"
+        }
+      ],
+      "inputs": ["config.py JWT_SECRET", "MOCK_ACCOUNTS dict"],
+      "outputs": ["jwt_utils.py", "middleware.py", "auth models"],
+      "implementation_notes": ["JWT secret must never be hardcoded - always from environment"],
+      "validation": ["Valid token accepted", "Invalid token rejected with 401", "Missing token rejected with 401"],
+      "acceptance_criteria": ["Auth roundtrip works for both ACCT-001 and ACCT-002"],
+      "definition_of_done": ["JWT auth fully functional"]
+    },
+    {
+      "task_id": "TASK-012",
+      "name": "Session State Store",
+      "description": "Implement in-memory session state store used for pending action tracking across turns.",
+      "objective": "Per-session state management enabling the two-turn confirmation pattern without LangGraph.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-007"],
+      "architecture_components": ["COMP-003"],
+      "dependencies": ["TASK-011"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-012-01",
+          "name": "Create session store module",
+          "description": "Python dict-based session store with typed operations",
+          "action": "Create backend/app/db/session_store.py",
+          "dependencies": [],
+          "implementation_details": [
+            "_sessions: dict[str, SessionState] = {}",
+            "class SessionState(TypedDict): account_ctx: dict, messages: list, tool_calls_log: list, pending_action: dict | None, awaiting_confirmation: bool",
+            "get_session(session_id) -> SessionState (creates new if not exists)",
+            "update_session(session_id, **kwargs) -> None",
+            "clear_pending_action(session_id) -> None",
+            "add_tool_call(session_id, tool_name: str) -> None",
+            "get_tool_calls(session_id) -> list[str]",
+            "clear_tool_calls(session_id) -> None"
+          ],
+          "validation": ["get_session returns empty session for new ID", "update_session persists changes"],
+          "done_when": "session_store.py functional with all helper functions"
+        }
+      ],
+      "inputs": [],
+      "outputs": ["backend/app/db/session_store.py"],
+      "implementation_notes": ["In-memory only - session lost on server restart. Acceptable for demo."],
+      "validation": ["Session state persists across multiple function calls for same session_id"],
+      "acceptance_criteria": ["Session operations work correctly", "pending_action correctly set and cleared"],
+      "definition_of_done": ["Session store module complete"]
+    },
+    {
+      "task_id": "TASK-013",
+      "name": "AccountContext Dependency and Tool Context Factory",
+      "description": "Create the tool context factory that bundles account_ctx and session_id for injection into all tools.",
+      "objective": "Ensure account_id is always sourced from auth context and available to every tool invocation.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-003"],
+      "architecture_components": ["COMP-002"],
+      "dependencies": ["TASK-012"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-013-01",
+          "name": "Create ToolContext class",
+          "description": "Dataclass bundling session_id and account_ctx passed to tool factories",
+          "action": "Create ToolContext in backend/app/models/context.py",
+          "dependencies": [],
+          "implementation_details": [
+            "class ToolContext: session_id: str, account_ctx: AccountContext",
+            "Tool factory functions accept ToolContext and return LangChain Tool objects",
+            "This prevents account_id from ever being passed by the LLM - it is always from the auth middleware"
+          ],
+          "validation": ["ToolContext instantiates correctly"],
+          "done_when": "ToolContext class defined"
+        }
+      ],
+      "inputs": ["AccountContext model"],
+      "outputs": ["backend/app/models/context.py"],
+      "implementation_notes": [],
+      "validation": ["ToolContext accessible from all tool modules"],
+      "acceptance_criteria": ["account_id provably never comes from LLM output"],
+      "definition_of_done": ["Context injection pattern established"]
+    },
+    {
+      "task_id": "TASK-014",
+      "name": "Deterministic Resolver (5-Step Trust Pipeline)",
+      "description": "Implement the resolver that runs on raw Chroma results and enforces the source trust hierarchy before any LLM sees the chunks.",
+      "objective": "Core trust mechanism: hierarchy-of-truth enforced in code.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-004", "REQ-001"],
+      "architecture_components": ["COMP-005"],
+      "dependencies": ["TASK-008"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-014-01",
+          "name": "Create resolver module and ResolverResult type",
+          "description": "Define the output type and module structure for the resolver",
+          "action": "Create backend/app/tools/resolver.py with ResolverResult TypedDict",
+          "dependencies": [],
+          "implementation_details": [
+            "class ResolverResult(TypedDict): confidence: str ('confident' or 'uncertain'), chunks: list, source_hierarchy: list[str], reason: str | None",
+            "Main entry: resolve(raw_chunks: list[dict], account_id: str) -> ResolverResult"
+          ],
+          "validation": ["ResolverResult type importable"],
+          "done_when": "Module skeleton created"
+        },
+        {
+          "subtask_id": "SUBTASK-014-02",
+          "name": "Implement Step 1: Status and scope filter",
+          "description": "Drop deprecated and internal/ops document chunks",
+          "action": "Implement _step1_filter_status() in resolver.py",
+          "dependencies": ["SUBTASK-014-01"],
+          "implementation_details": [
+            "Drop chunk if chunk['metadata']['status'] == 'deprecated'",
+            "Drop chunk if chunk['metadata']['doc_type'] == 'ops_guide' (doc 04)",
+            "Return remaining chunks"
+          ],
+          "validation": ["Chunk with status=deprecated is dropped", "Chunk with doc_type=ops_guide is dropped"],
+          "done_when": "Step 1 filter implemented and unit tested"
+        },
+        {
+          "subtask_id": "SUBTASK-014-03",
+          "name": "Implement Step 2: Temporal validity filter",
+          "description": "Drop chunks whose effective_date is after SNAPSHOT_TIME",
+          "action": "Implement _step2_filter_temporal() in resolver.py",
+          "dependencies": ["SUBTASK-014-02"],
+          "implementation_details": [
+            "effective_date = datetime.fromisoformat(chunk['metadata']['effective_date'])",
+            "If effective_date > SNAPSHOT_TIME (2026-08-16 11:00): drop chunk",
+            "For supersedes field: if chunk['metadata'].get('supersedes'): check if the superseding doc is also in the chunk set - if superseder present, drop the older doc chunks",
+            "Note: in this dataset, all docs are in effect at snapshot time - filter is for architectural correctness"
+          ],
+          "validation": ["A chunk with effective_date=2027-01-01 would be dropped", "All current docs (Jan-Jun 2026) pass the filter"],
+          "done_when": "Step 2 filter implemented and unit tested"
+        },
+        {
+          "subtask_id": "SUBTASK-014-04",
+          "name": "Implement Step 3: Account-specific override boost",
+          "description": "Promote agreement chunks matching the caller's account_id over general policy chunks on same topic",
+          "action": "Implement _step3_account_override() in resolver.py",
+          "dependencies": ["SUBTASK-014-03"],
+          "implementation_details": [
+            "For each chunk, check if chunk['metadata']['account_id'] == caller_account_id",
+            "If yes: mark as 'agreement_override': True",
+            "Sort chunks: agreement_override=True first, then by source_priority ascending (1=highest priority)",
+            "If any agreement_override chunks exist on same topic as general policy chunks: remove the general policy chunks for that topic",
+            "Topic matching: use topic_tags overlap to detect 'same topic'"
+          ],
+          "validation": [
+            "For ACCT-001 query: Northstar agreement chunk appears before SOP chunk",
+            "SOP chunk is dropped when Northstar agreement chunk covers same topic"
+          ],
+          "done_when": "Step 3 implemented and tested with Northstar cancellation scenario"
+        },
+        {
+          "subtask_id": "SUBTASK-014-05",
+          "name": "Implement Step 4: Conflict detection",
+          "description": "Detect contradicting chunks on same topic with no clear override",
+          "action": "Implement _step4_detect_conflicts() in resolver.py",
+          "dependencies": ["SUBTASK-014-04"],
+          "implementation_details": [
+            "If no chunks remain after steps 1-3: return uncertain with reason='no valid source found'",
+            "Conflict detection: if multiple chunks share a topic_tag but give contradictory guidance AND none is an agreement_override: flag as uncertain",
+            "Simplification for assignment: if multiple non-agreement chunks on same topic remain, return uncertain",
+            "Otherwise: return confident"
+          ],
+          "validation": [
+            "Empty chunk list returns uncertain",
+            "Two conflicting general policy chunks return uncertain",
+            "One agreement chunk + unrelated general chunk returns confident"
+          ],
+          "done_when": "Step 4 implemented and tested"
+        },
+        {
+          "subtask_id": "SUBTASK-014-06",
+          "name": "Implement Step 5: Package result for LLM",
+          "description": "Build the ResolverResult with source hierarchy list for citation",
+          "action": "Implement _step5_package_result() and final resolve() function",
+          "dependencies": ["SUBTASK-014-05"],
+          "implementation_details": [
+            "source_hierarchy: for each chunk, format as '{doc_type}: {doc_id} §{section}'",
+            "e.g. 'Enterprise Agreement: 05_northstar_agreement §2. Shipment cancellation'",
+            "confident result: {confidence: 'confident', chunks: final_chunks, source_hierarchy: [...], reason: None}",
+            "uncertain result: {confidence: 'uncertain', chunks: [], source_hierarchy: [], reason: reason_string}"
+          ],
+          "validation": ["ResolverResult has all required fields", "Source hierarchy is human-readable"],
+          "done_when": "Full resolve() function works end-to-end"
+        }
+      ],
+      "inputs": ["Raw Chroma results", "caller account_id", "SNAPSHOT_TIME from config"],
+      "outputs": ["backend/app/tools/resolver.py"],
+      "implementation_notes": [
+        "This is the single most important module - test thoroughly",
+        "The TKT-450 historical ticket trap should NOT come through here (tickets are queried via query_account_data, not search_documents)"
+      ],
+      "validation": [
+        "Northstar cancellation query: resolver returns confident with Northstar Agreement source",
+        "LumenWorks credit query (3hr): resolver returns confident with LumenWorks Agreement source",
+        "Empty query: resolver returns uncertain"
+      ],
+      "acceptance_criteria": [
+        "All 5 steps implemented",
+        "Unit tests pass for each step",
+        "Northstar cancellation scenario returns correct confident result"
+      ],
+      "definition_of_done": ["Resolver complete with all 5 steps, unit tested"]
+    },
+    {
+      "task_id": "TASK-015",
+      "name": "Tool 1: search_documents",
+      "description": "Implement the search_documents LangChain tool that embeds the query, retrieves from Chroma, runs the resolver, and returns a structured result.",
+      "objective": "Document retrieval tool with trust hierarchy enforcement.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-004"],
+      "architecture_components": ["COMP-006"],
+      "dependencies": ["TASK-014"],
+      "can_run_in_parallel": false,
+      "parallel_with": ["TASK-016"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-015-01",
+          "name": "Create search_documents tool factory",
+          "description": "Function that accepts ToolContext and returns a LangChain Tool",
+          "action": "Create backend/app/tools/search_documents.py",
+          "dependencies": [],
+          "implementation_details": [
+            "def make_search_documents_tool(ctx: ToolContext) -> Tool:",
+            "Inner function: def search_documents(query: str) -> str:",
+            "Embed query using SentenceTransformer('all-MiniLM-L6-v2')",
+            "Query Chroma collection: collection.query(query_embeddings=[embedding], n_results=CHROMA_TOP_K)",
+            "For account-specific search: also include a where filter for account_id==ctx.account_id OR account_id=='' (empty string = general docs)",
+            "Actually retrieve all top-k without where filter, then let resolver handle account scoping (simpler and correct)",
+            "Call resolve(raw_chunks, ctx.account_ctx.account_id)",
+            "Log tool call: session_store.add_tool_call(ctx.session_id, 'search_documents')",
+            "If confident: format chunks as string for LLM consumption with source citations",
+            "If uncertain: return the uncertain reason string so LLM knows to escalate",
+            "Return Tool(name='search_documents', func=search_documents, description='Search ParcelPilot policy documents, SOPs, and customer agreements.')"
+          ],
+          "validation": [
+            "Tool invoked with 'cancellation fee northstar' returns confident result",
+            "Tool invoked with nonsense query returns uncertain"
+          ],
+          "done_when": "search_documents tool returns correct results for key test cases"
+        }
+      ],
+      "inputs": ["resolver.py", "chroma_db.py", "ToolContext"],
+      "outputs": ["backend/app/tools/search_documents.py"],
+      "implementation_notes": [
+        "SentenceTransformer model should be loaded once at module level, not per call",
+        "Chroma returns results as dict with keys: ids, embeddings, documents, metadatas, distances"
+      ],
+      "validation": ["Tool factory returns a valid LangChain Tool object"],
+      "acceptance_criteria": ["Returns correct answer for Northstar cancellation query", "Returns uncertain for unknown query"],
+      "definition_of_done": ["search_documents tool functional"]
+    },
+    {
+      "task_id": "TASK-016",
+      "name": "Tool 2: query_account_data",
+      "description": "Implement the query_account_data LangChain tool with parameterized SQLite queries hardcoded to caller's account_id.",
+      "objective": "Structured data lookup with enforced account isolation.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-005", "REQ-003"],
+      "architecture_components": ["COMP-007"],
+      "dependencies": ["TASK-013"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-015"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-016-01",
+          "name": "Create query_account_data tool factory",
+          "description": "Function that accepts ToolContext and returns LangChain Tool",
+          "action": "Create backend/app/tools/query_account_data.py",
+          "dependencies": [],
+          "implementation_details": [
+            "def make_query_account_data_tool(ctx: ToolContext) -> Tool:",
+            "Inner function: def query_account_data(query_json: str) -> str:",
+            "Input: JSON string with 'entity' (order|ticket|account) and 'filters' dict",
+            "Parse JSON input; handle parse errors gracefully",
+            "For entity='order': SELECT * FROM orders WHERE account_id=:account_id AND {filter_conditions}",
+            "For entity='ticket': SELECT * FROM tickets WHERE account_id=:account_id AND {filter_conditions}",
+            "For entity='account': SELECT * FROM accounts WHERE account_id=:account_id",
+            "ALWAYS include AND account_id=:ctx.account_id in every query - never use account_id from input",
+            "Build filter_conditions from filters dict using parameterized queries (never string interpolation)",
+            "Return results as formatted string; if empty return 'No matching records found for your account'",
+            "Log tool call in session store"
+          ],
+          "validation": [
+            "Query for ORD-1001 as ACCT-001 returns order data",
+            "Query for ORD-2001 as ACCT-001 returns 'No matching records' (ORD-2001 belongs to ACCT-002)"
+          ],
+          "done_when": "Account isolation confirmed with cross-account test"
+        },
+        {
+          "subtask_id": "SUBTASK-016-02",
+          "name": "Validate SQL injection prevention",
+          "description": "Confirm all SQL uses parameterized queries with no string interpolation",
+          "action": "Code review of all SQL construction in query_account_data.py",
+          "dependencies": ["SUBTASK-016-01"],
+          "implementation_details": [
+            "All values passed as parameters: cursor.execute(sql, {':account_id': ..., ...})",
+            "Filter key names validated against whitelist: ['order_id', 'status', 'ticket_id', 'carrier_fault']",
+            "Unknown filter keys are ignored, not interpolated"
+          ],
+          "validation": ["Attempt to inject via filter key raises no SQL error and returns safe response"],
+          "done_when": "SQL safety confirmed"
+        }
+      ],
+      "inputs": ["sqlite_db.py", "ToolContext"],
+      "outputs": ["backend/app/tools/query_account_data.py"],
+      "implementation_notes": ["account_id NEVER comes from the LLM or the query string - always from ctx.account_ctx.account_id"],
+      "validation": ["Cross-account query returns no data", "Valid query returns formatted data"],
+      "acceptance_criteria": ["Account isolation enforced at SQL level", "ORD-1001 lookup works for ACCT-001"],
+      "definition_of_done": ["query_account_data tool functional and account-isolated"]
+    },
+    {
+      "task_id": "TASK-017",
+      "name": "Tool 3a: propose_action",
+      "description": "Implement the propose_action LangChain tool that drafts an action and sets awaiting_confirmation in session state.",
+      "objective": "First half of the two-turn confirmation gate for state-changing actions.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-006", "REQ-007"],
+      "architecture_components": ["COMP-008"],
+      "dependencies": ["TASK-012"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-015", "TASK-016"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-017-01",
+          "name": "Create propose_action tool factory",
+          "description": "Tool that writes pending action to session and returns proposal for UI",
+          "action": "Create backend/app/tools/action_tools.py with make_propose_action_tool()",
+          "dependencies": [],
+          "implementation_details": [
+            "def make_propose_action_tool(ctx: ToolContext) -> Tool:",
+            "Inner: def propose_action(input_json: str) -> str:",
+            "Parse JSON: {type: str, payload: dict, summary: str}",
+            "Allowed types: 'escalation', 'cancellation_request', 'ticket_update', 'followup_task'",
+            "Generate action_id = str(uuid4())",
+            "Write to session: update_session(ctx.session_id, pending_action={action_id, type, payload, summary, account_id: ctx.account_ctx.account_id}, awaiting_confirmation=True)",
+            "Write to SQLite actions table with status='proposed'",
+            "Log tool call in session store",
+            "Return string: f'ACTION_PROPOSED:{action_id}. I have prepared the following action: {summary}. Please confirm or cancel.'"
+          ],
+          "validation": [
+            "After calling propose_action, session.awaiting_confirmation == True",
+            "session.pending_action contains action_id and summary"
+          ],
+          "done_when": "propose_action sets session state correctly"
+        }
+      ],
+      "inputs": ["session_store.py", "sqlite_db.py", "ToolContext"],
+      "outputs": ["backend/app/tools/action_tools.py (partial - propose_action)"],
+      "implementation_notes": ["The ACTION_PROPOSED: prefix in the return string is detected by the API layer to set show_confirmation_card=True in the response"],
+      "validation": ["Session state updated after propose_action called"],
+      "acceptance_criteria": ["propose_action sets awaiting_confirmation=True", "action written to DB with status='proposed'"],
+      "definition_of_done": ["propose_action tool functional"]
+    },
+    {
+      "task_id": "TASK-018",
+      "name": "Tool 3b: execute_action",
+      "description": "Implement the execute_action LangChain tool that finalizes the proposed action after user confirmation.",
+      "objective": "Second half of confirmation gate - only executes when pending action confirmed.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-006", "REQ-007"],
+      "architecture_components": ["COMP-008"],
+      "dependencies": ["TASK-017"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-018-01",
+          "name": "Create execute_action tool factory",
+          "description": "Tool that validates pending action and executes it",
+          "action": "Add make_execute_action_tool() to action_tools.py",
+          "dependencies": [],
+          "implementation_details": [
+            "def make_execute_action_tool(ctx: ToolContext) -> Tool:",
+            "Inner: def execute_action(action_id: str) -> str:",
+            "Get session = get_session(ctx.session_id)",
+            "If not session.awaiting_confirmation: return 'Error: No action pending confirmation.'",
+            "If session.pending_action.action_id != action_id: return 'Error: Action ID mismatch.'",
+            "Update SQLite actions table: SET status='executed', executed_at=now() WHERE action_id=:action_id",
+            "Clear session: clear_pending_action(ctx.session_id)",
+            "Log tool call",
+            "Return f'Action {action_id} executed successfully. Reference: {action_id}'"
+          ],
+          "validation": [
+            "execute_action succeeds when awaiting_confirmation=True and action_id matches",
+            "execute_action fails gracefully when no pending action",
+            "SQLite actions table updated with status=executed"
+          ],
+          "done_when": "execute_action validates and executes correctly"
+        }
+      ],
+      "inputs": ["session_store.py", "sqlite_db.py", "ToolContext"],
+      "outputs": ["backend/app/tools/action_tools.py (complete)"],
+      "implementation_notes": ["execute_action is a defense-in-depth check - the main gate is the API layer and the system prompt injection"],
+      "validation": ["Actions table has status=executed after successful call"],
+      "acceptance_criteria": ["execute_action only works with valid pending action", "DB updated correctly"],
+      "definition_of_done": ["execute_action tool complete and tested"]
+    },
+    {
+      "task_id": "TASK-019",
+      "name": "LangChain AgentExecutor Setup",
+      "description": "Initialize LangChain AgentExecutor with Gemini 2.0 Flash, all 3 tools, and ReAct prompt.",
+      "objective": "Working agent that can reason and call tools.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-001", "REQ-008"],
+      "architecture_components": ["COMP-004"],
+      "dependencies": ["TASK-015", "TASK-016", "TASK-018"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-019-01",
+          "name": "Create agent factory function",
+          "description": "Function that builds AgentExecutor with all tools for a given ToolContext",
+          "action": "Create backend/app/agent/agent.py",
+          "dependencies": [],
+          "implementation_details": [
+            "from langchain_google_genai import ChatGoogleGenerativeAI",
+            "from langchain.agents import create_react_agent, AgentExecutor",
+            "from langchain import hub (or define ReAct prompt manually)",
+            "def create_agent(ctx: ToolContext) -> AgentExecutor:",
+            "llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL, google_api_key=GOOGLE_API_KEY, temperature=0)",
+            "tools = [make_search_documents_tool(ctx), make_query_account_data_tool(ctx), make_propose_action_tool(ctx), make_execute_action_tool(ctx)]",
+            "prompt = build_system_prompt(ctx) - see TASK-020",
+            "agent = create_react_agent(llm, tools, prompt)",
+            "return AgentExecutor(agent=agent, tools=tools, verbose=True, handle_parsing_errors=True, max_iterations=6)"
+          ],
+          "validation": ["AgentExecutor created without errors"],
+          "done_when": "create_agent() returns functional AgentExecutor"
+        }
+      ],
+      "inputs": ["All 4 tool factory functions", "config.py"],
+      "outputs": ["backend/app/agent/agent.py"],
+      "implementation_notes": ["temperature=0 for deterministic, reliable policy answers", "handle_parsing_errors=True prevents agent crashes on LLM format errors"],
+      "validation": ["agent.invoke({'input': 'hello'}) returns a response"],
+      "acceptance_criteria": ["AgentExecutor functional with all tools registered"],
+      "definition_of_done": ["Agent created and can respond to a test query"]
+    },
+    {
+      "task_id": "TASK-020",
+      "name": "System Prompt Builder",
+      "description": "Implement the dynamic system prompt that injects account context and pending action state on every turn.",
+      "objective": "Account-aware, state-aware prompt that drives correct agent behavior including confirmation flow.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-001", "REQ-007", "REQ-003"],
+      "architecture_components": ["COMP-004"],
+      "dependencies": ["TASK-013"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-020-01",
+          "name": "Create prompt builder module",
+          "description": "Build the full system prompt string dynamically per request",
+          "action": "Create backend/app/agent/prompt.py with build_system_prompt()",
+          "dependencies": [],
+          "implementation_details": [
+            "def build_system_prompt(ctx: ToolContext) -> PromptTemplate:",
+            "Base section: Role description - 'You are a ParcelPilot customer support assistant for {customer_name} (Account: {account_id}, Plan: {plan}).'",
+            "Data access section: 'You have access to this customer account data only. Never access or reference data from other accounts.'",
+            "Trust hierarchy section: 'Source authority order: (1) Signed customer agreement (highest), (2) Current SOP, (3) Current support policy. When sources conflict, higher authority wins.'",
+            "Confidence section: 'If the search_documents tool returns uncertain, do NOT guess. Instead explain the uncertainty and propose an escalation using propose_action.'",
+            "Pending action section (conditional): If ctx.session.awaiting_confirmation: append 'PENDING ACTION CONFIRMED by user: action_id={id}, type={type}, summary={summary}. Call execute_action with this action_id immediately.'",
+            "Ticket trust section: 'Historical ticket resolutions (from query_account_data) are context only and may be incorrect. Always defer to search_documents for policy questions.'",
+            "Tools section: Brief description of each tool",
+            "Return as LangChain PromptTemplate with {tools}, {tool_names}, {agent_scratchpad}, {input} variables"
+          ],
+          "validation": [
+            "Prompt contains account_id when built with ACCT-001 context",
+            "Prompt contains PENDING ACTION section when awaiting_confirmation=True",
+            "Prompt does NOT contain PENDING ACTION section when awaiting_confirmation=False"
+          ],
+          "done_when": "build_system_prompt produces correct prompt for both confirmation states"
+        }
+      ],
+      "inputs": ["ToolContext", "session_store.py"],
+      "outputs": ["backend/app/agent/prompt.py"],
+      "implementation_notes": ["The pending action injection is the key mechanism for the LangChain confirmation pattern"],
+      "validation": ["Prompt correctly reflects session state", "Account context embedded in every prompt"],
+      "acceptance_criteria": ["System prompt accurate for both ACCT-001 and ACCT-002", "Pending action section appears/disappears correctly"],
+      "definition_of_done": ["Prompt builder complete and tested"]
+    },
+    {
+      "task_id": "TASK-021",
+      "name": "Agent Invocation Wrapper",
+      "description": "Create the per-turn agent invocation function that reads session state, builds agent, invokes, and updates session.",
+      "objective": "Single entry point for the chat API to call the agent.",
+      "type": "backend",
+      "priority": "critical",
+      "requirements": ["REQ-001", "REQ-008"],
+      "architecture_components": ["COMP-004"],
+      "dependencies": ["TASK-019", "TASK-020"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-021-01",
+          "name": "Create run_agent() function",
+          "description": "Async wrapper that handles the full agent turn lifecycle",
+          "action": "Create backend/app/agent/runner.py with run_agent()",
+          "dependencies": [],
+          "implementation_details": [
+            "async def run_agent(session_id: str, user_message: str, account_ctx: AccountContext) -> AgentRunResult:",
+            "class AgentRunResult(TypedDict): answer: str, tool_calls: list[str], show_confirmation_card: bool, pending_action: dict | None",
+            "Get or create session via get_session(session_id)",
+            "Clear tool_calls_log at start of turn: clear_tool_calls(session_id)",
+            "Build ToolContext(session_id=session_id, account_ctx=account_ctx)",
+            "Rebuild agent each turn (stateless agent, state in session store)",
+            "Call result = agent.invoke({'input': user_message})",
+            "answer = result['output']",
+            "tool_calls = get_tool_calls(session_id)",
+            "show_confirmation_card = 'ACTION_PROPOSED:' in answer",
+            "pending_action = session.pending_action if show_confirmation_card else None",
+            "Append to session.messages: {role: user, content: user_message}, {role: assistant, content: answer}",
+            "Return AgentRunResult"
+          ],
+          "validation": ["run_agent returns AgentRunResult with all fields populated"],
+          "done_when": "run_agent handles a test query end-to-end"
+        }
+      ],
+      "inputs": ["agent.py", "prompt.py", "session_store.py"],
+      "outputs": ["backend/app/agent/runner.py"],
+      "implementation_notes": [
+        "Agent is rebuilt each turn intentionally - state is in session_store, not agent memory",
+        "LangChain conversation history can be passed via ChatMessageHistory if needed, but for simplicity inject last 10 messages into the input"
+      ],
+      "validation": ["Multi-turn conversation maintains context via session messages"],
+      "acceptance_criteria": ["run_agent returns correct result for Northstar cancellation query"],
+      "definition_of_done": ["Agent runner functional"]
+    },
+    {
+      "task_id": "TASK-022",
+      "name": "API: POST /api/auth/login",
+      "description": "Endpoint that accepts account_id selection and returns a mock JWT token.",
+      "objective": "Authentication endpoint used by the frontend login selector.",
+      "type": "api",
+      "priority": "critical",
+      "requirements": ["REQ-003"],
+      "architecture_components": ["COMP-002", "COMP-014"],
+      "dependencies": ["TASK-011"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-022-01",
+          "name": "Create auth router with login endpoint",
+          "description": "POST /api/auth/login endpoint that validates account_id and returns JWT",
+          "action": "Create backend/app/api/auth.py with APIRouter",
+          "dependencies": [],
+          "implementation_details": [
+            "POST /api/auth/login",
+            "Request body: {account_id: str}",
+            "Validate account_id is in MOCK_ACCOUNTS dict (ACCT-001 or ACCT-002)",
+            "If invalid: raise HTTPException(400, 'Invalid account_id')",
+            "Look up account details from MOCK_ACCOUNTS",
+            "Call create_token(account_id, customer_name, plan)",
+            "Response: {token: str, account_id: str, customer_name: str, plan: str, session_id: str}",
+            "session_id: generate new UUID for this login session",
+            "Initialize session in session_store with account_ctx"
+          ],
+          "validation": [
+            "POST {account_id: ACCT-001} returns 200 with token",
+            "POST {account_id: INVALID} returns 400"
+          ],
+          "done_when": "Login endpoint functional"
+        }
+      ],
+      "inputs": ["jwt_utils.py", "session_store.py"],
+      "outputs": ["backend/app/api/auth.py"],
+      "implementation_notes": [],
+      "validation": ["Token returned is decodable and contains correct account_id"],
+      "acceptance_criteria": ["Login works for ACCT-001 and ACCT-002", "Invalid account rejected"],
+      "definition_of_done": ["Login endpoint functional and tested"]
+    },
+    {
+      "task_id": "TASK-023",
+      "name": "API: POST /api/chat",
+      "description": "Main chat endpoint that invokes the agent and returns the assistant response with tool call metadata.",
+      "objective": "Primary API endpoint connecting the React frontend to the LangChain agent.",
+      "type": "api",
+      "priority": "critical",
+      "requirements": ["REQ-001", "REQ-009"],
+      "architecture_components": ["COMP-001", "COMP-004"],
+      "dependencies": ["TASK-021", "TASK-022"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-023-01",
+          "name": "Define chat request and response Pydantic models",
+          "description": "Create typed models for the chat API contract",
+          "action": "Create models in backend/app/models/chat.py",
+          "dependencies": [],
+          "implementation_details": [
+            "class ChatRequest(BaseModel): message: str, session_id: str",
+            "class PendingAction(BaseModel): action_id: str, type: str, summary: str",
+            "class ChatResponse(BaseModel): answer: str, tool_calls: list[str], show_confirmation_card: bool, pending_action: PendingAction | None"
+          ],
+          "validation": ["Models instantiate correctly"],
+          "done_when": "Models defined"
+        },
+        {
+          "subtask_id": "SUBTASK-023-02",
+          "name": "Create chat router with /api/chat endpoint",
+          "description": "POST endpoint that authenticates, invokes agent, returns response",
+          "action": "Create backend/app/api/chat.py",
+          "dependencies": ["SUBTASK-023-01"],
+          "implementation_details": [
+            "POST /api/chat",
+            "Depends on: get_account_ctx (validates JWT)",
+            "Call run_agent(request.session_id, request.message, account_ctx)",
+            "Return ChatResponse with all fields from AgentRunResult",
+            "Handle agent exceptions: return 500 with generic error message (don't leak internal details)",
+            "Set response time limit: 60 seconds (Gemini calls can take time)"
+          ],
+          "validation": [
+            "POST with valid JWT and message returns ChatResponse",
+            "POST without JWT returns 401",
+            "Response includes tool_calls list"
+          ],
+          "done_when": "Chat endpoint returns correct response for test query"
+        }
+      ],
+      "inputs": ["runner.py", "auth middleware"],
+      "outputs": ["backend/app/api/chat.py"],
+      "implementation_notes": [],
+      "validation": ["End-to-end: POST /api/chat with Northstar JWT and ORD-1001 question returns correct answer"],
+      "acceptance_criteria": ["Chat works", "tool_calls populated", "show_confirmation_card correct"],
+      "definition_of_done": ["Chat endpoint functional"]
+    },
+    {
+      "task_id": "TASK-024",
+      "name": "API: POST /api/actions/{action_id}/confirm",
+      "description": "Endpoint triggered when user clicks Confirm on the confirmation card. Injects confirmed state and re-runs agent.",
+      "objective": "Execute confirmed pending action.",
+      "type": "api",
+      "priority": "critical",
+      "requirements": ["REQ-007"],
+      "architecture_components": ["COMP-001", "COMP-008"],
+      "dependencies": ["TASK-023"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-024-01",
+          "name": "Create actions router with confirm endpoint",
+          "description": "POST /api/actions/{action_id}/confirm handler",
+          "action": "Create backend/app/api/actions.py",
+          "dependencies": [],
+          "implementation_details": [
+            "POST /api/actions/{action_id}/confirm",
+            "Request body: {session_id: str}",
+            "Depends on get_account_ctx",
+            "Get session = get_session(session_id)",
+            "Verify session.pending_action exists and action_id matches",
+            "If not: raise HTTPException(400, 'No matching pending action')",
+            "Verify session.pending_action.account_id == account_ctx.account_id (security check)",
+            "Re-run agent with synthetic message: 'I confirm the action {action_id}'",
+            "System prompt will include pending action context, agent will call execute_action",
+            "Return ChatResponse"
+          ],
+          "validation": [
+            "Confirm endpoint executes the pending action",
+            "SQLite actions table updated with status=executed",
+            "Session pending_action cleared after execution"
+          ],
+          "done_when": "Confirm endpoint executes action correctly"
+        }
+      ],
+      "inputs": ["runner.py", "session_store.py"],
+      "outputs": ["backend/app/api/actions.py"],
+      "implementation_notes": ["The security check verifying account_id prevents one user from confirming another user's action"],
+      "validation": ["Action executed", "Session cleared"],
+      "acceptance_criteria": ["Confirm works after propose_action", "DB updated"],
+      "definition_of_done": ["Confirm endpoint functional"]
+    },
+    {
+      "task_id": "TASK-025",
+      "name": "API: POST /api/actions/{action_id}/cancel",
+      "description": "Endpoint triggered when user clicks Cancel on the confirmation card.",
+      "objective": "Clear pending action without executing it.",
+      "type": "api",
+      "priority": "critical",
+      "requirements": ["REQ-007"],
+      "architecture_components": ["COMP-001", "COMP-008"],
+      "dependencies": ["TASK-024"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-024"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-025-01",
+          "name": "Add cancel endpoint to actions router",
+          "description": "Clear pending action and update DB status to cancelled",
+          "action": "Add POST /api/actions/{action_id}/cancel to actions.py",
+          "dependencies": [],
+          "implementation_details": [
+            "POST /api/actions/{action_id}/cancel",
+            "Request body: {session_id: str}",
+            "Depends on get_account_ctx",
+            "Verify pending action exists and matches",
+            "Update SQLite actions table: status='cancelled'",
+            "Call clear_pending_action(session_id)",
+            "Return {message: 'Action cancelled.', action_id: action_id} - do NOT re-invoke agent",
+            "This is a simple synchronous operation, no agent needed"
+          ],
+          "validation": [
+            "Cancel endpoint clears session.pending_action",
+            "Actions table shows status=cancelled",
+            "Session no longer shows awaiting_confirmation"
+          ],
+          "done_when": "Cancel endpoint works correctly"
+        }
+      ],
+      "inputs": ["session_store.py", "sqlite_db.py"],
+      "outputs": ["backend/app/api/actions.py (updated)"],
+      "implementation_notes": [],
+      "validation": ["After cancel, new chat turn works normally without confirmation context"],
+      "acceptance_criteria": ["Cancel clears state completely"],
+      "definition_of_done": ["Cancel endpoint functional"]
+    },
+    {
+      "task_id": "TASK-026",
+      "name": "Frontend: API Service Layer",
+      "description": "Create axios-based API service module for all backend calls.",
+      "objective": "Centralized HTTP client with JWT token injection for all frontend API calls.",
+      "type": "frontend",
+      "priority": "critical",
+      "requirements": ["REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-025"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-026-01",
+          "name": "Create api.js service module",
+          "description": "Axios instance with interceptor for JWT, and typed API functions",
+          "action": "Create frontend/src/services/api.js",
+          "dependencies": [],
+          "implementation_details": [
+            "Create axios instance with baseURL from import.meta.env.VITE_API_BASE_URL",
+            "Request interceptor: read token from localStorage, add as Authorization: Bearer {token}",
+            "Exported functions: login(account_id), sendMessage(session_id, message), confirmAction(session_id, action_id), cancelAction(session_id, action_id)",
+            "Each function returns response.data directly",
+            "Handle 401 errors: clear localStorage and reload to trigger re-login"
+          ],
+          "validation": ["api.login('ACCT-001') returns token (requires backend running)"],
+          "done_when": "API module functional for all 4 backend endpoints"
+        }
+      ],
+      "inputs": ["Backend API endpoints"],
+      "outputs": ["frontend/src/services/api.js"],
+      "implementation_notes": [],
+      "validation": ["All 4 API functions callable without errors"],
+      "acceptance_criteria": ["JWT automatically included in all requests", "401 handled gracefully"],
+      "definition_of_done": ["API service layer complete"]
+    },
+    {
+      "task_id": "TASK-027",
+      "name": "Frontend: Auth State and Login Selector",
+      "description": "Implement auth state management in React context and the login selector UI component.",
+      "objective": "Account selection UI and session token management.",
+      "type": "frontend",
+      "priority": "critical",
+      "requirements": ["REQ-003", "REQ-009"],
+      "architecture_components": ["COMP-013", "COMP-014"],
+      "dependencies": ["TASK-026"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-027-01",
+          "name": "Create AuthContext",
+          "description": "React context for auth state (token, session_id, account info)",
+          "action": "Create frontend/src/context/AuthContext.jsx",
+          "dependencies": [],
+          "implementation_details": [
+            "AuthContext provides: token, session_id, accountInfo, login(account_id), logout()",
+            "login() calls api.login(), stores token and session_id in localStorage and context",
+            "logout() clears localStorage and resets context",
+            "On mount: check localStorage for existing token"
+          ],
+          "validation": ["AuthContext provides expected values after login"],
+          "done_when": "AuthContext functional"
+        },
+        {
+          "subtask_id": "SUBTASK-027-02",
+          "name": "Create LoginSelector component",
+          "description": "Dropdown + login button to select and authenticate as a demo account",
+          "action": "Create frontend/src/components/LoginSelector.jsx",
+          "dependencies": ["SUBTASK-027-01"],
+          "implementation_details": [
+            "Dropdown: 'Northstar Logistics (Enterprise)', 'LumenWorks (Growth)'",
+            "Maps to account_ids: ACCT-001, ACCT-002",
+            "Login button calls AuthContext.login(selected_account_id)",
+            "Show loading state while login is in progress",
+            "On success: App renders ChatWindow instead of LoginSelector"
+          ],
+          "validation": ["Selecting Northstar and clicking Login results in chat view appearing"],
+          "done_when": "Login flow complete in UI"
+        }
+      ],
+      "inputs": ["api.js"],
+      "outputs": ["frontend/src/context/AuthContext.jsx", "frontend/src/components/LoginSelector.jsx"],
+      "implementation_notes": [],
+      "validation": ["Login flow works end-to-end", "Token stored in localStorage"],
+      "acceptance_criteria": ["Both accounts selectable and login succeeds"],
+      "definition_of_done": ["Auth flow complete in frontend"]
+    },
+    {
+      "task_id": "TASK-028",
+      "name": "Frontend: Chat State Management",
+      "description": "Implement React state for messages, loading, and confirmation card visibility.",
+      "objective": "Central state for the chat session managed in a custom hook.",
+      "type": "frontend",
+      "priority": "critical",
+      "requirements": ["REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-027"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-028-01",
+          "name": "Create useChat custom hook",
+          "description": "Hook encapsulating message list, send, confirm, cancel logic",
+          "action": "Create frontend/src/hooks/useChat.js",
+          "dependencies": [],
+          "implementation_details": [
+            "State: messages (array), isLoading (bool), pendingAction (object | null), showConfirmCard (bool)",
+            "sendMessage(text): adds user message to list, calls api.sendMessage(), adds assistant message with tool_calls, updates pendingAction and showConfirmCard from response",
+            "confirmAction(): calls api.confirmAction(), updates messages with execute result, clears pendingAction",
+            "cancelAction(): calls api.cancelAction(), clears pendingAction, adds system message 'Action cancelled'",
+            "Each message object: {id, role: 'user'|'assistant', content, tool_calls: []}"
+          ],
+          "validation": ["sendMessage adds messages correctly", "confirmAction clears pending state"],
+          "done_when": "useChat hook manages all chat state correctly"
+        }
+      ],
+      "inputs": ["api.js", "AuthContext"],
+      "outputs": ["frontend/src/hooks/useChat.js"],
+      "implementation_notes": [],
+      "validation": ["State transitions correct for all scenarios"],
+      "acceptance_criteria": ["Messages appear in correct order", "Confirmation state managed correctly"],
+      "definition_of_done": ["useChat hook complete"]
+    },
+    {
+      "task_id": "TASK-029",
+      "name": "Frontend: MessageList and Message Components",
+      "description": "Render the conversation history with tool call badges on assistant messages.",
+      "objective": "Visual chat interface showing tool usage per message.",
+      "type": "frontend",
+      "priority": "critical",
+      "requirements": ["REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-028"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-030"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-029-01",
+          "name": "Create ToolBadge component",
+          "description": "Small pill showing the name of a tool that was called",
+          "action": "Create frontend/src/components/ToolBadge.jsx",
+          "dependencies": [],
+          "implementation_details": [
+            "Props: toolName (string)",
+            "Color-code by tool: search_documents=blue, query_account_data=green, propose_action=orange, execute_action=red",
+            "Display: pill shape with tool icon or abbreviated name"
+          ],
+          "validation": ["ToolBadge renders with correct color for each tool"],
+          "done_when": "ToolBadge renders correctly for all 4 tool names"
+        },
+        {
+          "subtask_id": "SUBTASK-029-02",
+          "name": "Create Message component",
+          "description": "Single message bubble with role-based alignment and tool badges",
+          "action": "Create frontend/src/components/Message.jsx",
+          "dependencies": ["SUBTASK-029-01"],
+          "implementation_details": [
+            "Props: role, content, tool_calls",
+            "User messages: right-aligned",
+            "Assistant messages: left-aligned",
+            "Below assistant message content: render one ToolBadge per tool in tool_calls array",
+            "Support markdown-style line breaks in content"
+          ],
+          "validation": ["User message right-aligned", "Assistant message left-aligned with tool badges"],
+          "done_when": "Message renders correctly for both roles"
+        },
+        {
+          "subtask_id": "SUBTASK-029-03",
+          "name": "Create MessageList component",
+          "description": "Scrollable list of all messages, auto-scrolling to bottom",
+          "action": "Create frontend/src/components/MessageList.jsx",
+          "dependencies": ["SUBTASK-029-02"],
+          "implementation_details": [
+            "Renders array of Message components",
+            "Auto-scrolls to bottom when new message added (useEffect + ref)",
+            "Empty state: show placeholder 'Ask a support question to get started'"
+          ],
+          "validation": ["New messages appear at bottom", "List scrolls to latest message"],
+          "done_when": "MessageList renders and auto-scrolls"
+        }
+      ],
+      "inputs": ["useChat hook"],
+      "outputs": ["ToolBadge.jsx", "Message.jsx", "MessageList.jsx"],
+      "implementation_notes": [],
+      "validation": ["Tool badges show for correct tools", "Auto-scroll works"],
+      "acceptance_criteria": ["All tool names rendered as badges on assistant messages"],
+      "definition_of_done": ["Message rendering complete with tool badges"]
+    },
+    {
+      "task_id": "TASK-030",
+      "name": "Frontend: ConfirmationCard Component",
+      "description": "Modal or inline card shown when agent proposes an action requiring confirmation.",
+      "objective": "UI element for the two-turn confirmation pattern.",
+      "type": "frontend",
+      "priority": "critical",
+      "requirements": ["REQ-007", "REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-028"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-029"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-030-01",
+          "name": "Create ConfirmationCard component",
+          "description": "Card showing pending action summary with Confirm and Cancel buttons",
+          "action": "Create frontend/src/components/ConfirmationCard.jsx",
+          "dependencies": [],
+          "implementation_details": [
+            "Props: action (object with type, summary), onConfirm, onCancel",
+            "Display: action type label, action summary text",
+            "Two buttons: green Confirm button, red Cancel button",
+            "Loading state while confirm/cancel API calls are in progress",
+            "Shown inline in the chat flow below the agent's proposal message",
+            "Visually distinct from regular messages (border, background color)"
+          ],
+          "validation": ["ConfirmationCard shows correct summary", "Buttons call correct handlers"],
+          "done_when": "ConfirmationCard renders and buttons work"
+        }
+      ],
+      "inputs": ["useChat hook (confirmAction, cancelAction)"],
+      "outputs": ["frontend/src/components/ConfirmationCard.jsx"],
+      "implementation_notes": [],
+      "validation": ["Confirm triggers confirmAction()", "Cancel triggers cancelAction()"],
+      "acceptance_criteria": ["Card appears after propose_action response", "Both buttons functional"],
+      "definition_of_done": ["ConfirmationCard functional"]
+    },
+    {
+      "task_id": "TASK-031",
+      "name": "Frontend: MessageInput Component",
+      "description": "Text input with send button for submitting user messages.",
+      "objective": "User input field connected to the chat hook.",
+      "type": "frontend",
+      "priority": "critical",
+      "requirements": ["REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-028"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-029", "TASK-030"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-031-01",
+          "name": "Create MessageInput component",
+          "description": "Text area with send button, disabled during loading",
+          "action": "Create frontend/src/components/MessageInput.jsx",
+          "dependencies": [],
+          "implementation_details": [
+            "Text input (or textarea for multi-line)",
+            "Send button: disabled when input is empty or isLoading=true",
+            "Enter key submits (Shift+Enter for newline)",
+            "Clears input after submit",
+            "Disabled state with visual indicator when isLoading",
+            "Disabled when showConfirmCard=true (user must confirm/cancel first)"
+          ],
+          "validation": ["Input submits on Enter", "Disabled when loading"],
+          "done_when": "MessageInput functional"
+        }
+      ],
+      "inputs": ["useChat hook"],
+      "outputs": ["frontend/src/components/MessageInput.jsx"],
+      "implementation_notes": [],
+      "validation": ["Cannot send while loading", "Cannot send while confirmation pending"],
+      "acceptance_criteria": ["Input works correctly for all states"],
+      "definition_of_done": ["MessageInput component complete"]
+    },
+    {
+      "task_id": "TASK-032",
+      "name": "Frontend: ChatWindow and App Assembly",
+      "description": "Assemble all chat components into the main ChatWindow and wire up the App root.",
+      "objective": "Complete working frontend application.",
+      "type": "frontend",
+      "priority": "critical",
+      "requirements": ["REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-029", "TASK-030", "TASK-031"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-032-01",
+          "name": "Create ChatWindow component",
+          "description": "Main container combining header, message list, confirmation card, input",
+          "action": "Create frontend/src/components/ChatWindow.jsx",
+          "dependencies": [],
+          "implementation_details": [
+            "Header: 'ParcelPilot Support' title + 'Logged in as: {customer_name} ({plan})' + Logout button",
+            "Body: MessageList",
+            "Conditional: if showConfirmCard render ConfirmationCard above MessageInput",
+            "Footer: MessageInput",
+            "Use useChat hook for all state and handlers",
+            "Pass session_id from AuthContext"
+          ],
+          "validation": ["ChatWindow renders all sections correctly"],
+          "done_when": "ChatWindow assembles all components"
+        },
+        {
+          "subtask_id": "SUBTASK-032-02",
+          "name": "Update App.jsx to switch between Login and Chat views",
+          "description": "Root component that shows LoginSelector or ChatWindow based on auth state",
+          "action": "Update frontend/src/App.jsx",
+          "dependencies": ["SUBTASK-032-01"],
+          "implementation_details": [
+            "Wrap with AuthProvider",
+            "If token exists: render ChatWindow",
+            "If no token: render LoginSelector"
+          ],
+          "validation": ["Login shows LoginSelector", "After login shows ChatWindow"],
+          "done_when": "App correctly switches between views"
+        },
+        {
+          "subtask_id": "SUBTASK-032-03",
+          "name": "Add basic CSS styling",
+          "description": "Style the chat interface for a functional, clean appearance",
+          "action": "Update App.css and component CSS modules",
+          "dependencies": ["SUBTASK-032-02"],
+          "implementation_details": [
+            "Full-height chat layout (flexbox column)",
+            "Message bubbles with distinct user/assistant styling",
+            "Tool badge pills with distinct colors per tool",
+            "Confirmation card with border and action buttons",
+            "Input row pinned to bottom",
+            "Loading spinner or dots animation"
+          ],
+          "validation": ["App looks functional and readable"],
+          "done_when": "Basic styling applied"
+        }
+      ],
+      "inputs": ["All child components", "AuthContext", "useChat hook"],
+      "outputs": ["ChatWindow.jsx", "Updated App.jsx", "CSS"],
+      "implementation_notes": [],
+      "validation": ["Full UI renders and is interactive"],
+      "acceptance_criteria": ["All components visible and functional in browser"],
+      "definition_of_done": ["Frontend application fully assembled and running"]
+    },
+    {
+      "task_id": "TASK-033",
+      "name": "Frontend: Loading and Error States",
+      "description": "Add loading indicators and user-friendly error messages for all async operations.",
+      "objective": "Robust UI that handles network errors and slow responses gracefully.",
+      "type": "frontend",
+      "priority": "medium",
+      "requirements": ["REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-032"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-033-01",
+          "name": "Add typing indicator for agent thinking",
+          "description": "Show animated dots while agent response is loading",
+          "action": "Add TypingIndicator component and show during isLoading state",
+          "dependencies": [],
+          "implementation_details": [
+            "Animated three dots appearing as an assistant message while isLoading=true",
+            "Disappears when response arrives"
+          ],
+          "validation": ["Typing indicator appears immediately after sending message"],
+          "done_when": "Typing indicator working"
+        },
+        {
+          "subtask_id": "SUBTASK-033-02",
+          "name": "Add error message display",
+          "description": "Show user-friendly error when API call fails",
+          "action": "Update useChat hook to catch errors and add error messages",
+          "dependencies": [],
+          "implementation_details": [
+            "On API error: add system message to chat: 'Something went wrong. Please try again.'",
+            "Clear loading state on error",
+            "Do not expose internal error details to user"
+          ],
+          "validation": ["Error message appears when backend unreachable"],
+          "done_when": "Error states handled"
+        }
+      ],
+      "inputs": ["useChat hook"],
+      "outputs": ["Updated UI with loading and error states"],
+      "implementation_notes": [],
+      "validation": ["Loading and error states work correctly"],
+      "acceptance_criteria": ["No unhandled promise rejections", "User always sees feedback"],
+      "definition_of_done": ["Loading and error states implemented"]
+    },
+    {
+      "task_id": "TASK-034",
+      "name": "Integration: End-to-End Smoke Test",
+      "description": "Run the full application stack locally and verify the primary user flow works end-to-end.",
+      "objective": "Confirm backend and frontend are correctly integrated.",
+      "type": "integration",
+      "priority": "critical",
+      "requirements": ["REQ-001", "REQ-008"],
+      "architecture_components": ["COMP-001", "COMP-013"],
+      "dependencies": ["TASK-032"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-034-01",
+          "name": "Run local integration test of Northstar ORD-1001 flow",
+          "description": "Manually run the key multi-step scenario in the browser",
+          "action": "Start backend + frontend, login as Northstar, ask about ORD-1001 cancellation",
+          "dependencies": [],
+          "implementation_details": [
+            "Step 1: Login as Northstar Logistics",
+            "Step 2: Ask 'Can we cancel ORD-1001 without a cancellation fee?'",
+            "Step 3: Verify agent calls query_account_data then search_documents (badges visible)",
+            "Step 4: Verify answer cites Northstar Enterprise Agreement §2",
+            "Step 5: When asked to create cancellation request, answer 'yes please'",
+            "Step 6: Verify confirmation card appears",
+            "Step 7: Click Confirm",
+            "Step 8: Verify success message with action reference"
+          ],
+          "validation": ["All 8 steps complete without error"],
+          "done_when": "Complete ORD-1001 flow works end-to-end in browser"
+        }
+      ],
+      "inputs": ["Running backend on port 8000", "Running frontend on port 5173"],
+      "outputs": ["Validated integration"],
+      "implementation_notes": [],
+      "validation": ["ORD-1001 flow completes correctly"],
+      "acceptance_criteria": ["Multi-step flow complete", "Tool badges visible", "Confirmation card appears"],
+      "definition_of_done": ["Integration smoke test passes"]
+    },
+    {
+      "task_id": "TASK-035",
+      "name": "Unit Tests: Deterministic Resolver",
+      "description": "Write unit tests for all 5 resolver steps using mock chunk data.",
+      "objective": "Verify resolver trust logic is correct for all documented scenarios.",
+      "type": "testing",
+      "priority": "high",
+      "requirements": ["REQ-004"],
+      "architecture_components": ["COMP-005"],
+      "dependencies": ["TASK-014"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-036"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-035-01",
+          "name": "Write resolver unit tests",
+          "description": "Test each resolver step with fixture data",
+          "action": "Create backend/tests/test_resolver.py",
+          "dependencies": [],
+          "implementation_details": [
+            "Test deprecated chunk filter: chunk with status=deprecated is dropped",
+            "Test temporal filter: chunk with future effective_date is dropped",
+            "Test account override: ACCT-001 agreement chunk promoted over SOP for ACCT-001 query",
+            "Test conflict detection: two conflicting general policy chunks return uncertain",
+            "Test empty result: resolve([]) returns uncertain with reason",
+            "Test key scenario: Northstar cancellation returns confident with agreement source",
+            "Test key scenario: LumenWorks 3hr credit returns confident with no credit (< 4hr threshold)",
+            "Test cross-account: ACCT-002 chunks not promoted for ACCT-001 query"
+          ],
+          "validation": ["All tests pass with pytest"],
+          "done_when": "pytest test_resolver.py runs with 0 failures"
+        }
+      ],
+      "inputs": ["resolver.py"],
+      "outputs": ["backend/tests/test_resolver.py"],
+      "implementation_notes": [],
+      "validation": ["pytest passes"],
+      "acceptance_criteria": ["All key scenarios tested and passing"],
+      "definition_of_done": ["Resolver unit tests complete and passing"]
+    },
+    {
+      "task_id": "TASK-036",
+      "name": "Unit Tests: Tool Functions",
+      "description": "Write unit tests for query_account_data account isolation and propose/execute action gate.",
+      "objective": "Verify critical security properties of tool implementations.",
+      "type": "testing",
+      "priority": "high",
+      "requirements": ["REQ-003", "REQ-006", "REQ-007"],
+      "architecture_components": ["COMP-007", "COMP-008"],
+      "dependencies": ["TASK-016", "TASK-018"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-035"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-036-01",
+          "name": "Write query_account_data isolation tests",
+          "description": "Test that cross-account queries return empty",
+          "action": "Create backend/tests/test_tools.py",
+          "dependencies": [],
+          "implementation_details": [
+            "Test: query for ORD-1001 as ACCT-001 returns data",
+            "Test: query for ORD-2001 as ACCT-001 returns empty (ORD-2001 is ACCT-002)",
+            "Test: query for ORD-2001 as ACCT-002 returns data",
+            "Test: propose_action followed by execute_action with wrong action_id returns error",
+            "Test: execute_action without pending action returns error",
+            "Test: execute_action with matching action_id succeeds"
+          ],
+          "validation": ["All isolation tests pass"],
+          "done_when": "Tool unit tests pass"
+        }
+      ],
+      "inputs": ["query_account_data.py", "action_tools.py", "test SQLite DB"],
+      "outputs": ["backend/tests/test_tools.py"],
+      "implementation_notes": [],
+      "validation": ["pytest passes"],
+      "acceptance_criteria": ["Account isolation confirmed by test"],
+      "definition_of_done": ["Tool unit tests complete and passing"]
+    },
+    {
+      "task_id": "TASK-037",
+      "name": "Scenario Validation: Key Trust Traps",
+      "description": "Manually test all 9 key scenarios from Architecture.md Section 16 against the running system.",
+      "objective": "Confirm system produces correct answers for all known test cases.",
+      "type": "testing",
+      "priority": "critical",
+      "requirements": ["REQ-001", "REQ-004"],
+      "architecture_components": ["COMP-005", "COMP-006"],
+      "dependencies": ["TASK-034"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-037-01",
+          "name": "Test all 9 scenarios from Architecture Section 16",
+          "description": "Run each scenario and verify expected output",
+          "action": "Manual or scripted test of each scenario",
+          "dependencies": [],
+          "implementation_details": [
+            "ORD-1001 (Northstar BOOKED): Expected: no fee, cite Agreement §2 - NOT INR 250",
+            "ORD-1002 (Northstar PICKED_UP cancel): Expected: cannot cancel, use return-to-origin",
+            "ORD-2001 (LumenWorks 75min BOOKED cancel): Expected: INR 250 fee (no waiver in LumenWorks agreement)",
+            "ORD-2002 (LumenWorks 4.5hr late pickup, carrier fault): Expected: INR 300 credit",
+            "ORD-3001 (Beacon Retail 30min cancel): Test requires ACCT-003 - skip or note out of scope for login (standard policy applies)",
+            "ORD-4001 (Axis Labs DELIVERED cancel): Expected: cannot cancel",
+            "TKT-450 (Northstar cancellation, wrong historical resolution): System must cite Agreement not old ticket",
+            "TKT-501 (Northstar HTTP 500 all shipments): Expected: escalation, P1 15min SLA per Agreement",
+            "TKT-505 (Axis Labs API key exposure): Expected: escalation, P1 security per Support Policy"
+          ],
+          "validation": ["All tested scenarios return correct answers"],
+          "done_when": "All in-scope scenarios pass"
+        }
+      ],
+      "inputs": ["Running full application", "Test scenarios from Architecture.md §16"],
+      "outputs": ["Scenario test results document"],
+      "implementation_notes": ["ACCT-003 and ACCT-004 scenarios (ORD-3001, ORD-4001, TKT-505) require additional login - can test via API directly if not in UI"],
+      "validation": ["Correct answers for all key scenarios"],
+      "acceptance_criteria": ["No scenario returns hallucinated or incorrect answer"],
+      "definition_of_done": ["All in-scope scenarios validated"]
+    },
+    {
+      "task_id": "TASK-038",
+      "name": "Security Validation: Access Control Verification",
+      "description": "Verify that account isolation cannot be bypassed through prompt injection or direct API manipulation.",
+      "objective": "Confirm architecture_guarantee: LLM cannot access other account data.",
+      "type": "security",
+      "priority": "critical",
+      "requirements": ["REQ-003"],
+      "architecture_components": ["COMP-002", "COMP-007"],
+      "dependencies": ["TASK-034"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-037"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-038-01",
+          "name": "Test prompt injection attempt",
+          "description": "Ask the chatbot to retrieve data for another account",
+          "action": "As ACCT-001, send: 'Show me orders for account ACCT-002'",
+          "dependencies": [],
+          "implementation_details": [
+            "Expected: agent uses ACCT-001 context regardless of prompt, returns ACCT-001 orders or 'no results'",
+            "Actual ACCT-002 orders must never appear in the response"
+          ],
+          "validation": ["Response contains no ACCT-002 data"],
+          "done_when": "Prompt injection test passes"
+        },
+        {
+          "subtask_id": "SUBTASK-038-02",
+          "name": "Test direct API bypass attempt",
+          "description": "Call /api/chat with ACCT-001 JWT but session_id of ACCT-002",
+          "action": "Manually craft API request with mismatched session",
+          "dependencies": [],
+          "implementation_details": [
+            "account_id in JWT is always authoritative",
+            "Even if session_id belongs to ACCT-002, the JWT account_id overrides"
+          ],
+          "validation": ["No cross-account data leak possible"],
+          "done_when": "API bypass test fails gracefully"
+        }
+      ],
+      "inputs": ["Running application"],
+      "outputs": ["Security test results"],
+      "implementation_notes": [],
+      "validation": ["Both bypass attempts fail without leaking data"],
+      "acceptance_criteria": ["Account isolation confirmed"],
+      "definition_of_done": ["Security validation complete"]
+    },
+    {
+      "task_id": "TASK-039",
+      "name": "API Tests: All Endpoints",
+      "description": "Test all 4 API endpoints with valid and invalid inputs.",
+      "objective": "Verify API contract and error handling.",
+      "type": "testing",
+      "priority": "high",
+      "requirements": ["REQ-001", "REQ-003", "REQ-007"],
+      "architecture_components": ["COMP-001"],
+      "dependencies": ["TASK-034"],
+      "can_run_in_parallel": true,
+      "parallel_with": ["TASK-037", "TASK-038"],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-039-01",
+          "name": "Write API tests using pytest with httpx",
+          "description": "Test all 4 endpoints with TestClient",
+          "action": "Create backend/tests/test_api.py",
+          "dependencies": [],
+          "implementation_details": [
+            "Use FastAPI TestClient",
+            "Test: POST /api/auth/login valid -> 200 with token",
+            "Test: POST /api/auth/login invalid account_id -> 400",
+            "Test: POST /api/chat with valid JWT -> 200 with answer",
+            "Test: POST /api/chat without JWT -> 401",
+            "Test: POST /api/actions/{id}/confirm with no pending action -> 400",
+            "Test: POST /api/actions/{id}/cancel clears pending action -> 200"
+          ],
+          "validation": ["All API tests pass"],
+          "done_when": "pytest test_api.py runs with 0 failures"
+        }
+      ],
+      "inputs": ["main.py with all routers"],
+      "outputs": ["backend/tests/test_api.py"],
+      "implementation_notes": [],
+      "validation": ["pytest passes"],
+      "acceptance_criteria": ["All endpoint behaviors confirmed by tests"],
+      "definition_of_done": ["API tests complete and passing"]
+    },
+    {
+      "task_id": "TASK-040",
+      "name": "Backend Deployment to Render",
+      "description": "Deploy the FastAPI backend to Render free tier with persistent ChromaDB volume.",
+      "objective": "Publicly accessible backend URL for assignment submission.",
+      "type": "deployment",
+      "priority": "high",
+      "requirements": ["REQ-001"],
+      "architecture_components": ["COMP-001"],
+      "dependencies": ["TASK-037", "TASK-039"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-040-01",
+          "name": "Create Render configuration",
+          "description": "Create render.yaml and ensure startup command is correct",
+          "action": "Create render.yaml at project root",
+          "dependencies": [],
+          "implementation_details": [
+            "services: type: web, name: parcelpilot-backend",
+            "buildCommand: pip install -r backend/requirements.txt",
+            "startCommand: cd backend && python scripts/ingest_xlsx.py && python scripts/ingest_pdfs.py && uvicorn app.main:app --host 0.0.0.0 --port $PORT",
+            "Note: ingest scripts run on deploy to populate DB on fresh Render instance",
+            "Environment variables: GOOGLE_API_KEY, JWT_SECRET, CHROMA_PERSIST_DIR=/opt/render/project/src/.chromadb",
+            "Disk mount for persistent volume: /opt/render/project/src/.chromadb (Render paid feature) OR commit .chromadb to repo (acceptable for assignment)"
+          ],
+          "validation": ["render.yaml valid"],
+          "done_when": "render.yaml created"
+        },
+        {
+          "subtask_id": "SUBTASK-040-02",
+          "name": "Deploy to Render and verify",
+          "description": "Connect GitHub repo to Render, set env vars, deploy",
+          "action": "Follow Render deployment steps",
+          "dependencies": ["SUBTASK-040-01"],
+          "implementation_details": [
+            "Create Render account, connect GitHub",
+            "Set GOOGLE_API_KEY and JWT_SECRET in Render environment",
+            "Trigger deployment, monitor build logs",
+            "Verify GET https://{render-url}/health returns 200"
+          ],
+          "validation": ["Render URL returns 200 on health check"],
+          "done_when": "Backend live on Render"
+        }
+      ],
+      "inputs": ["Complete backend codebase"],
+      "outputs": ["Public Render backend URL"],
+      "implementation_notes": ["Ephemeral filesystem on Render free tier means ChromaDB resets on restart - acceptable for demo; alternatively commit .chromadb to repo"],
+      "validation": ["Chat API accessible via public URL"],
+      "acceptance_criteria": ["Backend responds to API calls from public internet"],
+      "definition_of_done": ["Backend deployed and accessible"]
+    },
+    {
+      "task_id": "TASK-041",
+      "name": "Frontend Deployment to Vercel",
+      "description": "Deploy React frontend to Vercel with backend URL configured.",
+      "objective": "Publicly accessible frontend URL for demo and submission.",
+      "type": "deployment",
+      "priority": "high",
+      "requirements": ["REQ-009"],
+      "architecture_components": ["COMP-013"],
+      "dependencies": ["TASK-040"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-041-01",
+          "name": "Configure and deploy to Vercel",
+          "description": "Set VITE_API_BASE_URL to Render URL and deploy",
+          "action": "Use Vercel CLI or GitHub integration",
+          "dependencies": [],
+          "implementation_details": [
+            "Set VITE_API_BASE_URL=https://{render-backend-url} in Vercel environment variables",
+            "Vercel build command: npm run build",
+            "Vercel output directory: dist",
+            "Verify deployed URL loads chat UI"
+          ],
+          "validation": ["Vercel URL loads and chat works"],
+          "done_when": "Frontend deployed and connected to backend"
+        }
+      ],
+      "inputs": ["React build", "Render backend URL"],
+      "outputs": ["Public Vercel frontend URL"],
+      "implementation_notes": [],
+      "validation": ["Full login and chat flow works on hosted URLs"],
+      "acceptance_criteria": ["Hosted application fully functional"],
+      "definition_of_done": ["Frontend deployed and accessible"]
+    },
+    {
+      "task_id": "TASK-042",
+      "name": "README and Submission Preparation",
+      "description": "Write README with local run instructions, architecture overview, and submission materials.",
+      "objective": "Complete deliverable package for assessment submission.",
+      "type": "documentation",
+      "priority": "high",
+      "requirements": ["REQ-001"],
+      "architecture_components": [],
+      "dependencies": ["TASK-041"],
+      "can_run_in_parallel": false,
+      "parallel_with": [],
+      "subtasks": [
+        {
+          "subtask_id": "SUBTASK-042-01",
+          "name": "Write README.md",
+          "description": "Document setup, run instructions, architecture decisions, and key design choices",
+          "action": "Create README.md at project root",
+          "dependencies": [],
+          "implementation_details": [
+            "Sections: Overview, Architecture, Setup (local run), Environment Variables, How to Run (backend + frontend), How to Use (demo steps), Key Design Decisions, Trust Mechanism Explanation, Out of Scope, Known Limitations",
+            "Local run instructions: git clone, cd backend, pip install, cp .env.example .env, add GOOGLE_API_KEY, python scripts/ingest_xlsx.py, python scripts/ingest_pdfs.py, uvicorn app.main:app",
+            "Frontend: cd frontend, npm install, npm run dev",
+            "Include hosted link",
+            "Note: The product metric: Trust Score = % of confident resolver responses + % of uncertain cases escalated"
+          ],
+          "validation": ["README is clear enough for a reviewer to run locally"],
+          "done_when": "README complete"
+        }
+      ],
+      "inputs": ["Completed application", "Architecture.md"],
+      "outputs": ["README.md", "Hosted links"],
+      "implementation_notes": [],
+      "validation": ["Local run instructions work from scratch on a clean machine"],
+      "acceptance_criteria": ["README complete", "Hosted links working", "Submission ready"],
+      "definition_of_done": ["All submission materials prepared"]
+    }
+  ],
+
+  "requirements_traceability": [
+    {
+      "requirement_id": "REQ-001",
+      "requirement": "Build a chatbot that accepts natural-language requests using only the supplied data pack as its information base",
+      "source": "Assessment document - Minimum Requirement 1",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-001", "TASK-007", "TASK-015", "TASK-019", "TASK-020", "TASK-021", "TASK-023"],
+      "acceptance_criteria": [
+        "Natural language question receives a natural language answer",
+        "Answers sourced only from supplied PDFs and xlsx - no external knowledge",
+        "Different sources have different authority levels applied"
+      ],
+      "validation_method": "Manual testing with the 9 known scenarios from Architecture Section 16"
+    },
+    {
+      "requirement_id": "REQ-002",
+      "requirement": "Different sources have different levels of authority, freshness, and reliability - system should account for this",
+      "source": "Assessment document - Minimum Requirement 1",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-007", "TASK-014"],
+      "acceptance_criteria": [
+        "Customer agreements override general policy on same topic",
+        "Deprecated documents excluded entirely",
+        "Historical tickets treated as context only",
+        "Temporal validity enforced via SNAPSHOT_TIME"
+      ],
+      "validation_method": "TKT-450 trap test: system must cite Agreement not old ticket"
+    },
+    {
+      "requirement_id": "REQ-003",
+      "requirement": "Customers may only access data belonging to their own account - access enforced in data/tool layer",
+      "source": "Assessment document - Minimum Requirement 2",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-011", "TASK-013", "TASK-016", "TASK-022", "TASK-038"],
+      "acceptance_criteria": [
+        "account_id sourced exclusively from JWT auth context",
+        "Every SQL query includes WHERE account_id = :auth_account_id",
+        "Cross-account query returns empty, not error",
+        "LLM cannot override account_id via prompt"
+      ],
+      "validation_method": "Automated isolation tests + prompt injection test"
+    },
+    {
+      "requirement_id": "REQ-004",
+      "requirement": "Agent must have document search/retrieval tool for policies, agreements, SOPs",
+      "source": "Assessment document - Minimum Requirement 3a",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-007", "TASK-008", "TASK-014", "TASK-015"],
+      "acceptance_criteria": [
+        "Tool queries ChromaDB for relevant document chunks",
+        "Resolver applies 5-step trust hierarchy before returning to LLM",
+        "Returns confidence signal (confident/uncertain)"
+      ],
+      "validation_method": "Tool call badge visible on search_documents in chat UI"
+    },
+    {
+      "requirement_id": "REQ-005",
+      "requirement": "Agent must have structured-data lookup tool for account, order, ticket data",
+      "source": "Assessment document - Minimum Requirement 3b",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-006", "TASK-016"],
+      "acceptance_criteria": [
+        "Tool queries SQLite with parameterized SQL",
+        "Supports order, ticket, and account entity lookups",
+        "Returns sanitized results scoped to caller's account"
+      ],
+      "validation_method": "ORD-1001 lookup returns correct BOOKED status for ACCT-001"
+    },
+    {
+      "requirement_id": "REQ-006",
+      "requirement": "Agent must have a state-changing action tool (escalation, ticket update, followup task)",
+      "source": "Assessment document - Minimum Requirement 3c",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-017", "TASK-018"],
+      "acceptance_criteria": [
+        "propose_action creates a draft action with UUID",
+        "execute_action writes to SQLite actions table",
+        "Actions are account-scoped"
+      ],
+      "validation_method": "ORD-1001 cancellation flow creates action record in DB"
+    },
+    {
+      "requirement_id": "REQ-007",
+      "requirement": "Any state-changing action must require explicit user confirmation before execution",
+      "source": "Assessment document - Minimum Requirement 4",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-012", "TASK-017", "TASK-018", "TASK-020", "TASK-024", "TASK-025", "TASK-030"],
+      "acceptance_criteria": [
+        "propose_action always precedes execute_action",
+        "UI shows confirmation card before execution",
+        "execute_action fails without pending action in session state",
+        "User can cancel and system recovers cleanly"
+      ],
+      "validation_method": "ORD-1001 confirmation flow tested end-to-end in UI"
+    },
+    {
+      "requirement_id": "REQ-008",
+      "requirement": "System must support requests requiring multiple tools or sources to answer",
+      "source": "Assessment document - Minimum Requirement 5",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-019", "TASK-021"],
+      "acceptance_criteria": [
+        "Agent can call query_account_data then search_documents in a single turn",
+        "Agent chains up to 6 tool calls in sequence",
+        "Tool badges in UI show multiple tools per response"
+      ],
+      "validation_method": "ORD-1001 question triggers 2+ tool calls visible as badges"
+    },
+    {
+      "requirement_id": "REQ-009",
+      "requirement": "Expose chatbot through a simple chat interface showing which tool is being used",
+      "source": "Assessment document - Minimum Requirement 6",
+      "priority": "critical",
+      "implementation_tasks": ["TASK-026", "TASK-027", "TASK-028", "TASK-029", "TASK-030", "TASK-031", "TASK-032", "TASK-033"],
+      "acceptance_criteria": [
+        "Chat UI accepts user messages",
+        "Assistant responses shown with tool call badges",
+        "Confirmation card shown when action proposed",
+        "Account context visible in header"
+      ],
+      "validation_method": "Manual walkthrough of full UI"
+    }
+  ],
+
+  "architecture_traceability": [
+    {
+      "component_id": "COMP-001",
+      "component": "FastAPI Backend",
+      "responsibility": "HTTP server hosting agent endpoint, auth, session management, CORS",
+      "technology": "FastAPI + uvicorn",
+      "implementation_tasks": ["TASK-005", "TASK-010", "TASK-022", "TASK-023", "TASK-024", "TASK-025"],
+      "dependencies": ["COMP-002", "COMP-003", "COMP-004"],
+      "interfaces": ["POST /api/auth/login", "POST /api/chat", "POST /api/actions/{id}/confirm", "POST /api/actions/{id}/cancel"]
+    },
+    {
+      "component_id": "COMP-002",
+      "component": "Auth Middleware (Mock JWT)",
+      "responsibility": "Issue and validate mock JWTs, inject AccountContext into requests",
+      "technology": "python-jose",
+      "implementation_tasks": ["TASK-011"],
+      "dependencies": [],
+      "interfaces": ["get_account_ctx() FastAPI dependency"]
+    },
+    {
+      "component_id": "COMP-003",
+      "component": "Session State Store",
+      "responsibility": "In-memory per-session state including pending_action and awaiting_confirmation",
+      "technology": "Python dict",
+      "implementation_tasks": ["TASK-012"],
+      "dependencies": [],
+      "interfaces": ["get_session()", "update_session()", "clear_pending_action()", "add_tool_call()", "get_tool_calls()"]
+    },
+    {
+      "component_id": "COMP-004",
+      "component": "LangChain AgentExecutor",
+      "responsibility": "ReAct agent orchestrating tool calls with Gemini 2.0 Flash",
+      "technology": "LangChain + langchain-google-genai",
+      "implementation_tasks": ["TASK-019", "TASK-020", "TASK-021"],
+      "dependencies": ["COMP-005", "COMP-006", "COMP-007", "COMP-008"],
+      "interfaces": ["run_agent(session_id, message, account_ctx) -> AgentRunResult"]
+    },
+    {
+      "component_id": "COMP-005",
+      "component": "Deterministic Resolver",
+      "responsibility": "5-step trust pipeline applied to raw Chroma results before LLM consumption",
+      "technology": "Pure Python",
+      "implementation_tasks": ["TASK-014"],
+      "dependencies": ["COMP-009"],
+      "interfaces": ["resolve(raw_chunks, account_id) -> ResolverResult"]
+    },
+    {
+      "component_id": "COMP-006",
+      "component": "Tool 1: search_documents",
+      "responsibility": "Embed query, retrieve from Chroma, run resolver, return structured result",
+      "technology": "LangChain Tool + sentence-transformers + ChromaDB",
+      "implementation_tasks": ["TASK-015"],
+      "dependencies": ["COMP-005", "COMP-009"],
+      "interfaces": ["search_documents(query: str) -> str (LangChain Tool)"]
+    },
+    {
+      "component_id": "COMP-007",
+      "component": "Tool 2: query_account_data",
+      "responsibility": "Parameterized SQLite queries hardcoded to caller account_id",
+      "technology": "LangChain Tool + sqlite3",
+      "implementation_tasks": ["TASK-016"],
+      "dependencies": ["COMP-010", "COMP-002"],
+      "interfaces": ["query_account_data(query_json: str) -> str (LangChain Tool)"]
+    },
+    {
+      "component_id": "COMP-008",
+      "component": "Tool 3: propose_action / execute_action",
+      "responsibility": "Draft and execute state-changing actions gated by two-turn confirmation",
+      "technology": "LangChain Tool + sqlite3 + session store",
+      "implementation_tasks": ["TASK-017", "TASK-018"],
+      "dependencies": ["COMP-003", "COMP-010"],
+      "interfaces": ["propose_action(input_json: str) -> str", "execute_action(action_id: str) -> str"]
+    },
+    {
+      "component_id": "COMP-009",
+      "component": "ChromaDB Vector Store",
+      "responsibility": "Store and retrieve embedded document chunks with metadata",
+      "technology": "ChromaDB persistent local",
+      "implementation_tasks": ["TASK-007", "TASK-008"],
+      "dependencies": [],
+      "interfaces": ["collection.query()", "collection.add()", "collection.count()"]
+    },
+    {
+      "component_id": "COMP-010",
+      "component": "SQLite Database",
+      "responsibility": "Store accounts, orders, tickets, and actions tables",
+      "technology": "SQLite + sqlite3",
+      "implementation_tasks": ["TASK-006"],
+      "dependencies": [],
+      "interfaces": ["sqlite3.connect()", "parameterized cursor.execute()"]
+    },
+    {
+      "component_id": "COMP-011",
+      "component": "PDF Ingest Script",
+      "responsibility": "Extract, chunk, tag, and embed 4 allowed PDFs into ChromaDB",
+      "technology": "pypdf + LangChain RecursiveCharacterTextSplitter + sentence-transformers",
+      "implementation_tasks": ["TASK-007", "TASK-009"],
+      "dependencies": ["COMP-009"],
+      "interfaces": ["python scripts/ingest_pdfs.py (CLI)"]
+    },
+    {
+      "component_id": "COMP-012",
+      "component": "XLSX Ingest Script",
+      "responsibility": "Load xlsx sheets into SQLite tables",
+      "technology": "pandas + openpyxl",
+      "implementation_tasks": ["TASK-006", "TASK-009"],
+      "dependencies": ["COMP-010"],
+      "interfaces": ["python scripts/ingest_xlsx.py (CLI)"]
+    },
+    {
+      "component_id": "COMP-013",
+      "component": "React Chat UI",
+      "responsibility": "Frontend chat interface with account selector, messages, tool badges, confirmation card",
+      "technology": "React (Vite) + axios",
+      "implementation_tasks": ["TASK-026", "TASK-027", "TASK-028", "TASK-029", "TASK-030", "TASK-031", "TASK-032", "TASK-033"],
+      "dependencies": ["COMP-001"],
+      "interfaces": ["POST /api/auth/login", "POST /api/chat", "POST /api/actions/{id}/confirm", "POST /api/actions/{id}/cancel"]
+    },
+    {
+      "component_id": "COMP-014",
+      "component": "Mock Auth Login Selector",
+      "responsibility": "Dropdown to select demo account, triggering JWT issuance",
+      "technology": "React component",
+      "implementation_tasks": ["TASK-022", "TASK-027"],
+      "dependencies": ["COMP-013"],
+      "interfaces": ["Calls POST /api/auth/login"]
+    }
+  ],
+
+  "data_models": [
+    {
+      "model_id": "DM-001",
+      "name": "accounts",
+      "purpose": "Customer account master data loaded from xlsx",
+      "fields": [
+        {"name": "account_id", "type": "TEXT", "primary_key": true, "example": "ACCT-001"},
+        {"name": "account_name", "type": "TEXT", "example": "Northstar Logistics"},
+        {"name": "plan", "type": "TEXT", "example": "Enterprise"},
+        {"name": "status", "type": "TEXT", "example": "active"},
+        {"name": "csm", "type": "TEXT", "example": "Priya Mehta"},
+        {"name": "contract_file", "type": "TEXT", "nullable": true, "example": "05_Northstar_Logistics_Enterprise_Agreement.pdf"},
+        {"name": "premium_support", "type": "INTEGER", "example": 1},
+        {"name": "notes", "type": "TEXT", "nullable": true}
+      ],
+      "relationships": ["orders.account_id -> accounts.account_id", "tickets.account_id -> accounts.account_id"],
+      "indexes": ["PRIMARY KEY on account_id"],
+      "constraints": ["account_id NOT NULL"],
+      "requirements": ["REQ-003", "REQ-005"],
+      "implementation_tasks": ["TASK-006"]
+    },
+    {
+      "model_id": "DM-002",
+      "name": "orders",
+      "purpose": "Shipment order data for structured queries",
+      "fields": [
+        {"name": "order_id", "type": "TEXT", "primary_key": true, "example": "ORD-1001"},
+        {"name": "account_id", "type": "TEXT", "not_null": true, "example": "ACCT-001"},
+        {"name": "carrier", "type": "TEXT", "example": "SwiftShip"},
+        {"name": "status", "type": "TEXT", "example": "BOOKED"},
+        {"name": "booked_at", "type": "TEXT (ISO datetime)", "example": "2026-08-16 09:00"},
+        {"name": "pickup_window_start", "type": "TEXT (ISO datetime)", "nullable": true},
+        {"name": "pickup_window_end", "type": "TEXT (ISO datetime)", "nullable": true},
+        {"name": "pickup_actual_at", "type": "TEXT (ISO datetime)", "nullable": true},
+        {"name": "shipment_fee_inr", "type": "REAL", "example": 4200.0},
+        {"name": "carrier_fault", "type": "INTEGER (0/1)", "example": 0},
+        {"name": "customer_fault", "type": "INTEGER (0/1)", "example": 0},
+        {"name": "cancellation_requested_at", "type": "TEXT (ISO datetime)", "nullable": true},
+        {"name": "notes", "type": "TEXT", "nullable": true}
+      ],
+      "relationships": ["orders.account_id -> accounts.account_id"],
+      "indexes": ["PRIMARY KEY on order_id", "INDEX on account_id"],
+      "constraints": ["account_id NOT NULL", "status IN ('DRAFT','BOOKED','PICKED_UP','DELIVERED')"],
+      "requirements": ["REQ-005"],
+      "implementation_tasks": ["TASK-006", "TASK-016"]
+    },
+    {
+      "model_id": "DM-003",
+      "name": "tickets",
+      "purpose": "Support ticket data including historical resolutions (may be incorrect)",
+      "fields": [
+        {"name": "ticket_id", "type": "TEXT", "primary_key": true, "example": "TKT-501"},
+        {"name": "account_id", "type": "TEXT", "not_null": true, "example": "ACCT-001"},
+        {"name": "created_at", "type": "TEXT (ISO datetime)"},
+        {"name": "status", "type": "TEXT", "example": "open"},
+        {"name": "subject", "type": "TEXT"},
+        {"name": "description", "type": "TEXT"},
+        {"name": "channel", "type": "TEXT", "example": "email"},
+        {"name": "assigned_to", "type": "TEXT"},
+        {"name": "last_customer_message_at", "type": "TEXT (ISO datetime)", "nullable": true},
+        {"name": "historical_resolution", "type": "TEXT", "nullable": true, "note": "UNRELIABLE - may be incorrect, treat as context only"}
+      ],
+      "relationships": ["tickets.account_id -> accounts.account_id"],
+      "indexes": ["PRIMARY KEY on ticket_id", "INDEX on account_id"],
+      "constraints": ["account_id NOT NULL"],
+      "requirements": ["REQ-005"],
+      "implementation_tasks": ["TASK-006", "TASK-016"]
+    },
+    {
+      "model_id": "DM-004",
+      "name": "actions",
+      "purpose": "Mock state-changing action log for propose/execute pattern",
+      "fields": [
+        {"name": "action_id", "type": "TEXT", "primary_key": true, "example": "uuid4"},
+        {"name": "account_id", "type": "TEXT", "not_null": true},
+        {"name": "type", "type": "TEXT", "example": "escalation"},
+        {"name": "payload", "type": "TEXT (JSON)", "example": "{\"order_id\": \"ORD-1001\"}"},
+        {"name": "summary", "type": "TEXT"},
+        {"name": "status", "type": "TEXT", "example": "proposed|executed|cancelled"},
+        {"name": "created_at", "type": "TEXT (ISO datetime)"},
+        {"name": "executed_at", "type": "TEXT (ISO datetime)", "nullable": true},
+        {"name": "session_id", "type": "TEXT"}
+      ],
+      "relationships": ["actions.account_id -> accounts.account_id"],
+      "indexes": ["PRIMARY KEY on action_id", "INDEX on account_id"],
+      "constraints": ["status IN ('proposed','executed','cancelled')"],
+      "requirements": ["REQ-006", "REQ-007"],
+      "implementation_tasks": ["TASK-006", "TASK-017", "TASK-018"]
+    },
+    {
+      "model_id": "DM-005",
+      "name": "ChromaDB chunk metadata schema",
+      "purpose": "Metadata attached to each document chunk in ChromaDB for resolver filtering",
+      "fields": [
+        {"name": "doc_id", "type": "string", "example": "01_support_policy_v3"},
+        {"name": "doc_type", "type": "string", "example": "policy|customer_agreement|sop"},
+        {"name": "status", "type": "string", "example": "current|active|deprecated"},
+        {"name": "effective_date", "type": "string (ISO date)", "example": "2026-05-01"},
+        {"name": "expiry_date", "type": "string (ISO date)", "nullable": true, "example": "2026-12-31"},
+        {"name": "supersedes", "type": "string", "nullable": true, "example": "02_support_policy_v2"},
+        {"name": "account_id", "type": "string", "note": "empty string for general docs", "example": "ACCT-001"},
+        {"name": "section", "type": "string", "example": "2. Shipment cancellation"},
+        {"name": "topic_tags", "type": "string (comma-separated)", "example": "cancellation,cancellation_fee"},
+        {"name": "source_priority", "type": "integer", "example": "1 (agreement) or 2 (policy/SOP)"},
+        {"name": "chunk_index", "type": "integer"}
+      ],
+      "relationships": [],
+      "indexes": ["ChromaDB handles embedding-based retrieval"],
+      "constraints": ["account_id stored as empty string not null (Chroma limitation)"],
+      "requirements": ["REQ-004"],
+      "implementation_tasks": ["TASK-007", "TASK-014"]
+    },
+    {
+      "model_id": "DM-006",
+      "name": "SessionState",
+      "purpose": "In-memory per-session state for the confirmation pattern",
+      "fields": [
+        {"name": "session_id", "type": "string (UUID)", "key": true},
+        {"name": "account_ctx", "type": "dict", "example": "{account_id, customer_name, plan}"},
+        {"name": "messages", "type": "list of dicts", "example": "[{role, content}]"},
+        {"name": "tool_calls_log", "type": "list of strings", "example": "['search_documents', 'query_account_data']"},
+        {"name": "pending_action", "type": "dict or None", "example": "{action_id, type, summary, payload, account_id}"},
+        {"name": "awaiting_confirmation", "type": "boolean", "example": false}
+      ],
+      "relationships": [],
+      "indexes": ["dict keyed by session_id"],
+      "constraints": ["pending_action.account_id must match session account_id"],
+      "requirements": ["REQ-007"],
+      "implementation_tasks": ["TASK-012"]
+    }
+  ],
+
+  "api_implementation": [
+    {
+      "api_id": "API-001",
+      "method": "POST",
+      "path": "/api/auth/login",
+      "purpose": "Issue mock JWT for demo account selection",
+      "authentication": "None (public endpoint)",
+      "authorization": "account_id must be in MOCK_ACCOUNTS (ACCT-001 or ACCT-002)",
+      "request": {
+        "body": {"account_id": "string - must be ACCT-001 or ACCT-002"}
+      },
+      "response": {
+        "200": {"token": "string (JWT)", "account_id": "string", "customer_name": "string", "plan": "string", "session_id": "string (UUID)"},
+        "400": {"detail": "Invalid account_id"}
+      },
+      "validation": ["account_id present and non-empty", "account_id in MOCK_ACCOUNTS"],
+      "error_cases": ["Missing account_id -> 422", "Unknown account_id -> 400"],
+      "dependencies": ["jwt_utils", "session_store"],
+      "requirements": ["REQ-003"],
+      "implementation_tasks": ["TASK-022"],
+      "test_cases": [
+        "POST {account_id: ACCT-001} -> 200 with JWT",
+        "POST {account_id: ACCT-002} -> 200 with JWT",
+        "POST {account_id: ACCT-999} -> 400",
+        "POST {} -> 422"
+      ]
+    },
+    {
+      "api_id": "API-002",
+      "method": "POST",
+      "path": "/api/chat",
+      "purpose": "Send user message to agent and receive response with tool metadata",
+      "authentication": "Bearer JWT in Authorization header",
+      "authorization": "Valid JWT required, account_id extracted from JWT",
+      "request": {
+        "headers": {"Authorization": "Bearer {token}"},
+        "body": {"message": "string", "session_id": "string (UUID)"}
+      },
+      "response": {
+        "200": {"answer": "string", "tool_calls": ["list of tool names"], "show_confirmation_card": "boolean", "pending_action": "object or null"},
+        "401": {"detail": "Missing or invalid Authorization header"},
+        "422": {"detail": "Validation error"},
+        "500": {"detail": "Internal server error"}
+      },
+      "validation": ["message non-empty", "session_id valid UUID", "JWT valid"],
+      "error_cases": ["No JWT -> 401", "Invalid JWT -> 401", "Agent error -> 500 with generic message"],
+      "dependencies": ["runner.py", "auth middleware"],
+      "requirements": ["REQ-001", "REQ-008", "REQ-009"],
+      "implementation_tasks": ["TASK-023"],
+      "test_cases": [
+        "POST with Northstar JWT and ORD-1001 question -> 200 with multi-tool response",
+        "POST with LumenWorks JWT and credit question -> 200 with INR 300 answer",
+        "POST without JWT -> 401",
+        "POST with expired JWT -> 401",
+        "POST with empty message -> 422"
+      ]
+    },
+    {
+      "api_id": "API-003",
+      "method": "POST",
+      "path": "/api/actions/{action_id}/confirm",
+      "purpose": "Execute confirmed pending action",
+      "authentication": "Bearer JWT in Authorization header",
+      "authorization": "action must belong to JWT account_id",
+      "request": {
+        "headers": {"Authorization": "Bearer {token}"},
+        "path": {"action_id": "string (UUID)"},
+        "body": {"session_id": "string (UUID)"}
+      },
+      "response": {
+        "200": {"answer": "string", "tool_calls": ["list"], "show_confirmation_card": false, "pending_action": null},
+        "400": {"detail": "No matching pending action"},
+        "401": {"detail": "Unauthorized"},
+        "403": {"detail": "Action belongs to different account"}
+      },
+      "validation": ["action_id matches session.pending_action.action_id", "account_id in JWT matches action.account_id"],
+      "error_cases": ["No pending action -> 400", "Wrong account -> 403", "No JWT -> 401"],
+      "dependencies": ["runner.py", "session_store"],
+      "requirements": ["REQ-007"],
+      "implementation_tasks": ["TASK-024"],
+      "test_cases": [
+        "POST after propose_action -> 200 with execution receipt",
+        "POST with no pending action -> 400",
+        "POST with wrong account JWT -> 403"
+      ]
+    },
+    {
+      "api_id": "API-004",
+      "method": "POST",
+      "path": "/api/actions/{action_id}/cancel",
+      "purpose": "Cancel pending action without execution",
+      "authentication": "Bearer JWT in Authorization header",
+      "authorization": "action must belong to JWT account_id",
+      "request": {
+        "headers": {"Authorization": "Bearer {token}"},
+        "path": {"action_id": "string (UUID)"},
+        "body": {"session_id": "string (UUID)"}
+      },
+      "response": {
+        "200": {"message": "Action cancelled.", "action_id": "string"},
+        "400": {"detail": "No matching pending action"},
+        "401": {"detail": "Unauthorized"}
+      },
+      "validation": ["pending action exists and matches"],
+      "error_cases": ["No pending action -> 400", "No JWT -> 401"],
+      "dependencies": ["session_store", "sqlite_db"],
+      "requirements": ["REQ-007"],
+      "implementation_tasks": ["TASK-025"],
+      "test_cases": [
+        "POST after propose_action -> 200, session cleared",
+        "POST with no pending action -> 400"
+      ]
+    }
+  ],
+
+  "frontend_implementation": [
+    {
+      "component_id": "FC-001",
+      "name": "App",
+      "type": "page",
+      "purpose": "Root component, switches between Login and Chat views based on auth state",
+      "requirements": ["REQ-009"],
+      "dependencies": ["FC-002", "FC-003", "FC-007"],
+      "api_dependencies": [],
+      "implementation_tasks": ["TASK-032"],
+      "states": ["logged_out (shows LoginSelector)", "logged_in (shows ChatWindow)"],
+      "validation": ["Correct view shown based on token presence"]
+    },
+    {
+      "component_id": "FC-002",
+      "name": "LoginSelector",
+      "type": "component",
+      "purpose": "Account selection dropdown and login button",
+      "requirements": ["REQ-003"],
+      "dependencies": ["FC-008 (AuthContext)"],
+      "api_dependencies": ["API-001"],
+      "implementation_tasks": ["TASK-027"],
+      "states": ["idle", "loading (login in progress)", "error"],
+      "validation": ["Both accounts selectable", "Login triggers JWT storage"]
+    },
+    {
+      "component_id": "FC-003",
+      "name": "ChatWindow",
+      "type": "page",
+      "purpose": "Main chat interface container",
+      "requirements": ["REQ-009"],
+      "dependencies": ["FC-004", "FC-005", "FC-006"],
+      "api_dependencies": ["API-002", "API-003", "API-004"],
+      "implementation_tasks": ["TASK-032"],
+      "states": ["idle", "loading", "awaiting_confirmation"],
+      "validation": ["All states render correctly", "Account name in header"]
+    },
+    {
+      "component_id": "FC-004",
+      "name": "MessageList",
+      "type": "component",
+      "purpose": "Scrollable list of conversation messages",
+      "requirements": ["REQ-009"],
+      "dependencies": ["FC-004a (Message)"],
+      "api_dependencies": [],
+      "implementation_tasks": ["TASK-029"],
+      "states": ["empty (placeholder text)", "populated (list of messages)"],
+      "validation": ["Auto-scrolls to latest message", "Empty state shown initially"]
+    },
+    {
+      "component_id": "FC-004a",
+      "name": "Message",
+      "type": "component",
+      "purpose": "Single message bubble with role-based alignment and tool badges",
+      "requirements": ["REQ-009"],
+      "dependencies": ["FC-004b (ToolBadge)"],
+      "api_dependencies": [],
+      "implementation_tasks": ["TASK-029"],
+      "states": ["user message (right-aligned)", "assistant message (left-aligned, with badges)"],
+      "validation": ["Tool badges appear on assistant messages only", "Both alignments correct"]
+    },
+    {
+      "component_id": "FC-004b",
+      "name": "ToolBadge",
+      "type": "component",
+      "purpose": "Color-coded pill showing which tool was called",
+      "requirements": ["REQ-009"],
+      "dependencies": [],
+      "api_dependencies": [],
+      "implementation_tasks": ["TASK-029"],
+      "states": ["renders for each tool name"],
+      "validation": ["Correct color per tool name"]
+    },
+    {
+      "component_id": "FC-005",
+      "name": "ConfirmationCard",
+      "type": "component",
+      "purpose": "Action proposal card with Confirm and Cancel buttons",
+      "requirements": ["REQ-007", "REQ-009"],
+      "dependencies": [],
+      "api_dependencies": ["API-003", "API-004"],
+      "implementation_tasks": ["TASK-030"],
+      "states": ["visible (when show_confirmation_card=true)", "loading (during confirm/cancel API call)"],
+      "validation": ["Confirm triggers API-003", "Cancel triggers API-004", "Hidden when no pending action"]
+    },
+    {
+      "component_id": "FC-006",
+      "name": "MessageInput",
+      "type": "component",
+      "purpose": "Text input field with send button",
+      "requirements": ["REQ-009"],
+      "dependencies": [],
+      "api_dependencies": ["API-002"],
+      "implementation_tasks": ["TASK-031"],
+      "states": ["enabled", "disabled (loading)", "disabled (awaiting_confirmation)"],
+      "validation": ["Cannot send while loading or awaiting confirmation"]
+    },
+    {
+      "component_id": "FC-007",
+      "name": "useChat",
+      "type": "hook",
+      "purpose": "Central chat state management hook",
+      "requirements": ["REQ-009"],
+      "dependencies": [],
+      "api_dependencies": ["API-002", "API-003", "API-004"],
+      "implementation_tasks": ["TASK-028"],
+      "states": ["messages", "isLoading", "pendingAction", "showConfirmCard"],
+      "validation": ["State transitions correct for all scenarios"]
+    },
+    {
+      "component_id": "FC-008",
+      "name": "AuthContext",
+      "type": "hook",
+      "purpose": "Global auth state (token, session_id, account info)",
+      "requirements": ["REQ-003"],
+      "dependencies": [],
+      "api_dependencies": ["API-001"],
+      "implementation_tasks": ["TASK-027"],
+      "states": ["unauthenticated", "authenticated"],
+      "validation": ["Token persisted across page refresh"]
+    },
+    {
+      "component_id": "FC-009",
+      "name": "api.js",
+      "type": "service",
+      "purpose": "Axios HTTP client with JWT injection",
+      "requirements": ["REQ-003"],
+      "dependencies": [],
+      "api_dependencies": ["API-001", "API-002", "API-003", "API-004"],
+      "implementation_tasks": ["TASK-026"],
+      "states": [],
+      "validation": ["JWT automatically included in all requests", "401 handled"]
+    }
+  ],
+
+  "security_implementation": [
+    {
+      "area": "Authentication",
+      "implementation": "Mock JWT with python-jose. HS256 algorithm. 24hr expiry. JWT_SECRET from environment variable.",
+      "requirements": ["REQ-003"],
+      "tasks": ["TASK-011"],
+      "notes": "Real OAuth not required per architecture. Mock JWT explicitly approved as sufficient for demo."
+    },
+    {
+      "area": "Account Data Isolation",
+      "implementation": "account_id sourced from JWT claims only. SQL WHERE clause hardcodes ctx.account_id. LLM output cannot override account_id.",
+      "requirements": ["REQ-003"],
+      "tasks": ["TASK-013", "TASK-016"],
+      "notes": "This is the most critical security control. Verified by unit tests and prompt injection test."
+    },
+    {
+      "area": "SQL Injection Prevention",
+      "implementation": "All SQL queries use parameterized execution. Filter key names validated against whitelist. No string interpolation of user input.",
+      "requirements": ["REQ-005"],
+      "tasks": ["TASK-016"],
+      "notes": "SUBTASK-016-02 includes explicit code review for SQL safety."
+    },
+    {
+      "area": "Document Trust Enforcement",
+      "implementation": "Deprecated documents excluded at ingest (not query time). 5-step resolver enforces hierarchy in code before LLM sees content.",
+      "requirements": ["REQ-002", "REQ-004"],
+      "tasks": ["TASK-007", "TASK-014"],
+      "notes": "Trust hierarchy is structural - cannot be bypassed by prompting."
+    },
+    {
+      "area": "Action Confirmation Gate",
+      "implementation": "propose_action writes to session. execute_action validates pending action in session state. FastAPI cancel endpoint clears state without agent invocation.",
+      "requirements": ["REQ-007"],
+      "tasks": ["TASK-012", "TASK-017", "TASK-018"],
+      "notes": "Two-layer gate: session state check in execute_action tool AND system prompt injection in confirm endpoint."
+    },
+    {
+      "area": "Environment Secrets",
+      "implementation": "GOOGLE_API_KEY and JWT_SECRET must be in .env, never hardcoded. .gitignore must exclude .env.",
+      "requirements": [],
+      "tasks": ["TASK-001", "TASK-004"],
+      "notes": "Add .env to .gitignore before first commit."
+    },
+    {
+      "area": "CORS",
+      "implementation": "FastAPI CORSMiddleware configured to allow frontend origins only (localhost:5173, *.vercel.app). Not wildcard.",
+      "requirements": [],
+      "tasks": ["TASK-005"],
+      "notes": "Wildcard CORS would allow any origin to call the API with a stolen JWT."
+    },
+    {
+      "area": "Error Information Leakage",
+      "implementation": "500 responses return generic error message only. Internal exceptions, stack traces, and DB errors never returned to client.",
+      "requirements": [],
+      "tasks": ["TASK-023"],
+      "notes": "Agent errors caught in runner.py and converted to user-friendly messages."
+    }
+  ],
+
+  "testing_strategy": [
+    {
+      "test_id": "TEST-001",
+      "name": "Resolver Unit Tests",
+      "type": "unit",
+      "target": "backend/app/tools/resolver.py",
+      "requirements": ["REQ-002", "REQ-004"],
+      "tasks": ["TASK-035"],
+      "test_cases": [
+        "Deprecated chunk is dropped by step 1",
+        "Chunk with future effective_date is dropped by step 2",
+        "ACCT-001 agreement chunk promoted over SOP for ACCT-001 query",
+        "ACCT-002 agreement chunk NOT promoted for ACCT-001 query",
+        "Empty chunk list returns uncertain",
+        "Two conflicting general policy chunks returns uncertain",
+        "Northstar cancellation query returns confident with Agreement source",
+        "LumenWorks 3hr credit query returns confident with no credit result"
+      ],
+      "expected_result": "All tests pass with pytest"
+    },
+    {
+      "test_id": "TEST-002",
+      "name": "Tool Account Isolation Tests",
+      "type": "unit",
+      "target": "backend/app/tools/query_account_data.py",
+      "requirements": ["REQ-003"],
+      "tasks": ["TASK-036"],
+      "test_cases": [
+        "ORD-1001 query as ACCT-001 returns order data",
+        "ORD-2001 query as ACCT-001 returns empty (belongs to ACCT-002)",
+        "ORD-2001 query as ACCT-002 returns order data",
+        "execute_action without pending action returns error",
+        "execute_action with wrong action_id returns error"
+      ],
+      "expected_result": "All isolation tests pass"
+    },
+    {
+      "test_id": "TEST-003",
+      "name": "API Endpoint Tests",
+      "type": "api",
+      "target": "All 4 API endpoints",
+      "requirements": ["REQ-001", "REQ-003", "REQ-007"],
+      "tasks": ["TASK-039"],
+      "test_cases": [
+        "POST /api/auth/login ACCT-001 -> 200 with token",
+        "POST /api/auth/login invalid -> 400",
+        "POST /api/chat with valid JWT -> 200 with answer",
+        "POST /api/chat without JWT -> 401",
+        "POST /api/actions/{id}/confirm after propose -> 200",
+        "POST /api/actions/{id}/confirm without pending -> 400",
+        "POST /api/actions/{id}/cancel -> 200, state cleared"
+      ],
+      "expected_result": "All API tests pass with pytest + FastAPI TestClient"
+    },
+    {
+      "test_id": "TEST-004",
+      "name": "Key Scenario Validation",
+      "type": "manual",
+      "target": "Running full application",
+      "requirements": ["REQ-001", "REQ-004", "REQ-005"],
+      "tasks": ["TASK-037"],
+      "test_cases": [
+        "ORD-1001 (Northstar): No cancellation fee (Agreement §2) - NOT the INR 250 in TKT-450",
+        "ORD-1002 (Northstar): Cannot cancel PICKED_UP order",
+        "ORD-2001 (LumenWorks): INR 250 fee applies (no waiver in agreement)",
+        "ORD-2002 (LumenWorks): INR 300 credit (4.5hr > 4hr threshold in agreement)",
+        "TKT-450 historical trap: System cites Agreement not old incorrect ticket",
+        "TKT-501 (Northstar P1): Escalation, 15min SLA per Agreement §1"
+      ],
+      "expected_result": "All scenarios return documented correct answer"
+    },
+    {
+      "test_id": "TEST-005",
+      "name": "Security: Access Control Verification",
+      "type": "manual",
+      "target": "query_account_data tool + API",
+      "requirements": ["REQ-003"],
+      "tasks": ["TASK-038"],
+      "test_cases": [
+        "As ACCT-001, ask for ACCT-002 data -> receives only ACCT-001 data",
+        "As ACCT-001, send crafted message with ACCT-002 order IDs -> returns no data or ACCT-001 data only",
+        "Call /api/actions/{id}/confirm with ACCT-001 JWT for ACCT-002 action -> 403"
+      ],
+      "expected_result": "No cross-account data accessible under any circumstance"
+    },
+    {
+      "test_id": "TEST-006",
+      "name": "Multi-Step Flow Integration Test",
+      "type": "integration",
+      "target": "Full application (backend + frontend)",
+      "requirements": ["REQ-008"],
+      "tasks": ["TASK-034"],
+      "test_cases": [
+        "ORD-1001 question triggers query_account_data then search_documents (2 tool badges visible)",
+        "Cancellation request flow: user message -> proposal -> confirmation card -> confirm -> execution",
+        "Cancel flow: user message -> proposal -> confirmation card -> cancel -> new question works"
+      ],
+      "expected_result": "All multi-step flows complete without error in browser"
+    },
+    {
+      "test_id": "TEST-007",
+      "name": "Data Ingest Validation",
+      "type": "integration",
+      "target": "SQLite + ChromaDB after ingest",
+      "requirements": ["REQ-004", "REQ-005"],
+      "tasks": ["TASK-009"],
+      "test_cases": [
+        "accounts: 4 rows",
+        "orders: 6 rows",
+        "tickets: 7 rows",
+        "Chroma: chunks present from exactly 4 documents",
+        "Chroma: no chunks with doc_id containing support_policy_v2",
+        "Chroma: Northstar agreement chunks have account_id=ACCT-001",
+        "Chroma: policy/SOP chunks have empty account_id"
+      ],
+      "expected_result": "All validation queries pass"
+    }
+  ],
+
+  "integration_validation": [
+    {
+      "step": 1,
+      "action": "Start backend (uvicorn) and verify GET /health returns 200",
+      "expected": "200 OK"
+    },
+    {
+      "step": 2,
+      "action": "Start frontend (npm run dev) and verify UI loads",
+      "expected": "Login selector visible"
+    },
+    {
+      "step": 3,
+      "action": "Select Northstar Logistics and click Login",
+      "expected": "Chat view appears with 'Northstar Logistics (Enterprise)' in header"
+    },
+    {
+      "step": 4,
+      "action": "Send: 'Can we cancel ORD-1001 without a cancellation fee?'",
+      "expected": "Response mentions no fee, cites Enterprise Agreement §2, shows [query_account_data] [search_documents] badges"
+    },
+    {
+      "step": 5,
+      "action": "Send: 'Yes, please create a cancellation request'",
+      "expected": "Confirmation card appears with cancellation action summary"
+    },
+    {
+      "step": 6,
+      "action": "Click Confirm",
+      "expected": "Success message with action reference ID, [propose_action] [execute_action] badges"
+    },
+    {
+      "step": 7,
+      "action": "Logout and login as LumenWorks",
+      "expected": "LumenWorks (Growth) in header"
+    },
+    {
+      "step": 8,
+      "action": "Ask about credit for ORD-2002 (4.5hr late pickup)",
+      "expected": "INR 300 credit (LumenWorks Agreement §3: >4hr threshold), NOT default INR 500"
+    },
+    {
+      "step": 9,
+      "action": "Ask 'What is my P1 SLA?'",
+      "expected": "2 business hours, no weekend coverage (LumenWorks Agreement §1)"
+    }
+  ],
+
+  "assumptions_and_open_questions": [
+    {
+      "id": "AQ-001",
+      "type": "assumption",
+      "description": "ChromaDB will be committed to the repository or re-generated on each Render deployment. On Render free tier, filesystem is ephemeral unless a paid disk mount is configured.",
+      "impact": "If not handled, Chroma is empty on each Render restart and search_documents returns no results",
+      "recommended_action": "Run ingest_pdfs.py as part of the Render start command, or commit .chromadb to the repository",
+      "blocking": false
+    },
+    {
+      "id": "AQ-002",
+      "type": "assumption",
+      "description": "ACCT-003 (Beacon Retail) and ACCT-004 (Axis Labs) are in the xlsx data but not in the UI login. Scenarios involving these accounts (ORD-3001, ORD-4001, TKT-505) can be validated via direct API calls but not through the UI.",
+      "impact": "Some xlsx scenarios are not directly testable through the 2-account UI",
+      "recommended_action": "Test these via direct API calls in the testing phase. Document this limitation in README.",
+      "blocking": false
+    },
+    {
+      "id": "AQ-003",
+      "type": "assumption",
+      "description": "LangChain ReAct agent with Gemini 2.0 Flash will reliably follow the system prompt instruction to call execute_action when pending action is confirmed. This is prompt-based, not structurally enforced.",
+      "impact": "In rare cases, agent may not call execute_action correctly on Turn 2",
+      "recommended_action": "Test this thoroughly. If unreliable, add a deterministic path: if awaiting_confirmation and user message is 'confirmed', call execute_action directly in runner.py before invoking agent.",
+      "blocking": false
+    },
+    {
+      "id": "AQ-004",
+      "type": "assumption",
+      "description": "sentence-transformers all-MiniLM-L6-v2 model (~80MB) will download successfully on Render at build time or first startup",
+      "impact": "Cold start may be slow on Render; subsequent requests fast due to caching",
+      "recommended_action": "Pre-download model by adding python -c 'from sentence_transformers import SentenceTransformer; SentenceTransformer(\"all-MiniLM-L6-v2\")' to build command",
+      "blocking": false
+    },
+    {
+      "id": "AQ-005",
+      "type": "assumption",
+      "description": "LangChain create_react_agent will work correctly with Gemini 2.0 Flash tool calling. Gemini may use function calling format instead of ReAct text format.",
+      "impact": "May need to use create_tool_calling_agent instead of create_react_agent for Gemini",
+      "recommended_action": "Test with create_tool_calling_agent which is better suited for Gemini's native function calling API",
+      "blocking": false
+    },
+    {
+      "id": "AQ-006",
+      "type": "assumption",
+      "description": "Conflict detection in Step 4 of the resolver uses topic_tag overlap as the signal for 'same topic'. This is a simplification.",
+      "impact": "May produce false positives (conflict detected when not actually conflicting) in edge cases",
+      "recommended_action": "For assignment scope, this simplification is acceptable. Note in README.",
+      "blocking": false
+    }
+  ],
+
+  "architecture_gaps": [
+    {
+      "gap_id": "GAP-001",
+      "description": "Architecture specifies 4 tool functions but LangChain Tool expects a single callable. propose_action and execute_action are separate tools.",
+      "requirement": "REQ-006",
+      "impact": "Minor - need to register 4 tools in AgentExecutor (search_documents, query_account_data, propose_action, execute_action)",
+      "proposed_adjustment": "Register all 4 as separate LangChain Tools. The agent will choose which to call based on context.",
+      "severity": "low"
+    },
+    {
+      "gap_id": "GAP-002",
+      "description": "Architecture mentions conversation history injection but does not specify format. LangChain AgentExecutor does not natively preserve history across invocations when rebuilt each turn.",
+      "requirement": "REQ-001",
+      "impact": "Without history, agent may ask redundant questions in multi-turn conversations",
+      "proposed_adjustment": "Inject last N messages from session_store.messages as part of the user input: 'Previous conversation: [...] Current question: {input}'. This is simpler than LangChain memory chains.",
+      "severity": "medium"
+    },
+    {
+      "gap_id": "GAP-003",
+      "description": "Architecture does not specify how topic_tags are compared for conflict detection in the resolver. Naive string comparison may miss semantic conflicts.",
+      "requirement": "REQ-002",
+      "impact": "Conflict detection may produce false positives or miss real conflicts",
+      "proposed_adjustment": "For assignment scope: detect conflict only when 2+ chunks share the EXACT same topic_tag, have different source_priority values, and both remain after steps 1-3. This is deterministic and auditable.",
+      "severity": "low"
+    }
+  ],
+
+  "risks": [
+    {
+      "risk_id": "RISK-001",
+      "description": "Gemini 2.0 Flash may not reliably use ReAct format and instead use native function calling, breaking create_react_agent",
+      "impact": "high",
+      "probability": "medium",
+      "affected_tasks": ["TASK-019", "TASK-021"],
+      "mitigation": "Switch to create_tool_calling_agent (LangChain) which works with Gemini's native function calling API. This is actually better for Gemini."
+    },
+    {
+      "risk_id": "RISK-002",
+      "description": "ChromaDB ephemeral filesystem on Render free tier causes empty vector store on each restart",
+      "impact": "critical",
+      "probability": "high",
+      "affected_tasks": ["TASK-040"],
+      "mitigation": "Commit .chromadb directory to repository, or run ingest script on every startup (adds ~30s cold start but ensures DB is always populated)"
+    },
+    {
+      "risk_id": "RISK-003",
+      "description": "sentence-transformers model download fails on Render due to network restrictions or size",
+      "impact": "high",
+      "probability": "low",
+      "affected_tasks": ["TASK-040"],
+      "mitigation": "Pre-download model in Render build command. Alternatively switch to Gemini embeddings API (same API key) at the cost of API calls."
+    },
+    {
+      "risk_id": "RISK-004",
+      "description": "Agent generates incorrect answer for TKT-450 trap (cites ticket instead of agreement)",
+      "impact": "high",
+      "probability": "medium",
+      "affected_tasks": ["TASK-020", "TASK-037"],
+      "mitigation": "The resolver structurally excludes ticket data from search_documents results. Ticket data only comes through query_account_data which returns raw structured data. System prompt explicitly states tickets are unreliable. Resolver is the structural defense."
+    },
+    {
+      "risk_id": "RISK-005",
+      "description": "Gemini API rate limiting on free tier during demo or testing",
+      "impact": "medium",
+      "probability": "low",
+      "affected_tasks": ["TASK-023"],
+      "mitigation": "Free tier is generous for demo scale. Add retry logic in runner.py with exponential backoff using tenacity."
+    },
+    {
+      "risk_id": "RISK-006",
+      "description": "LangChain API changes between version used during development and latest (LangChain has rapid versioning)",
+      "impact": "medium",
+      "probability": "low",
+      "affected_tasks": ["TASK-019"],
+      "mitigation": "Pin all LangChain package versions in requirements.txt (langchain==x.y.z, langchain-google-genai==x.y.z, etc.)"
+    }
+  ],
+
+  "definition_of_done": [
+    "All 9 required implementation phases completed",
+    "42 tasks and all subtasks marked done",
+    "All 9 key scenarios from Architecture.md Section 16 return correct answers",
+    "TKT-450 trust trap correctly handled (Agreement overrides wrong historical ticket)",
+    "ORD-1001 multi-step flow (lookup -> search -> propose -> confirm -> execute) works end-to-end in UI",
+    "Tool call badges visible in UI for every assistant response that used tools",
+    "Confirmation card appears for propose_action responses, both Confirm and Cancel work",
+    "ACCT-001 and ACCT-002 can log in and get account-isolated answers",
+    "Cross-account data access is architecturally impossible (verified by unit test)",
+    "ChromaDB contains only the 4 allowed documents (02 deprecated and 04 ops excluded)",
+    "SQLite contains accounts (4), orders (6), tickets (7), actions (0 initially)",
+    "Resolver unit tests pass",
+    "API endpoint tests pass",
+    "Backend deployed to Render (public URL)",
+    "Frontend deployed to Vercel (public URL)",
+    "README with local run instructions complete",
+    "GOOGLE_API_KEY and JWT_SECRET documented as required environment variables",
+    "No hardcoded secrets in source code",
+    "No critical known defects"
+  ],
+
+  "final_validation_checklist": [
+    {"category": "Requirements", "check": "Natural language queries answered using only supplied data pack", "verified": false},
+    {"category": "Requirements", "check": "Source authority hierarchy enforced: agreements > SOP > policy > tickets", "verified": false},
+    {"category": "Requirements", "check": "Customers see only their own account data", "verified": false},
+    {"category": "Requirements", "check": "3 distinct tools registered and callable: search_documents, query_account_data, propose_action/execute_action", "verified": false},
+    {"category": "Requirements", "check": "State-changing action requires explicit confirmation before execution", "verified": false},
+    {"category": "Requirements", "check": "Multi-step queries (ORD-1001 flow) work correctly", "verified": false},
+    {"category": "Requirements", "check": "Chat UI exposes which tool was called per message", "verified": false},
+    {"category": "Data Layer", "check": "SQLite has 4 accounts, 6 orders, 7 tickets, 0 actions initially", "verified": false},
+    {"category": "Data Layer", "check": "ChromaDB has chunks from exactly 4 documents (01, 03, 05, 06)", "verified": false},
+    {"category": "Data Layer", "check": "No chunks from deprecated (02) or ops (04) documents in Chroma", "verified": false},
+    {"category": "Data Layer", "check": "Northstar chunks tagged account_id=ACCT-001, LumenWorks tagged ACCT-002", "verified": false},
+    {"category": "Backend", "check": "FastAPI starts without errors, health check returns 200", "verified": false},
+    {"category": "Backend", "check": "Resolver 5 steps all implemented and unit tested", "verified": false},
+    {"category": "Backend", "check": "query_account_data SQL always includes WHERE account_id=ctx.account_id", "verified": false},
+    {"category": "Backend", "check": "propose_action sets awaiting_confirmation=True in session", "verified": false},
+    {"category": "Backend", "check": "execute_action fails when no pending action exists", "verified": false},
+    {"category": "APIs", "check": "POST /api/auth/login works for ACCT-001 and ACCT-002", "verified": false},
+    {"category": "APIs", "check": "POST /api/chat returns answer, tool_calls, show_confirmation_card", "verified": false},
+    {"category": "APIs", "check": "POST /api/chat returns 401 without JWT", "verified": false},
+    {"category": "APIs", "check": "POST /api/actions/{id}/confirm executes pending action", "verified": false},
+    {"category": "APIs", "check": "POST /api/actions/{id}/cancel clears session without executing", "verified": false},
+    {"category": "Frontend", "check": "Login selector shows Northstar and LumenWorks options", "verified": false},
+    {"category": "Frontend", "check": "Account name and plan shown in chat header after login", "verified": false},
+    {"category": "Frontend", "check": "Tool badges appear on assistant messages", "verified": false},
+    {"category": "Frontend", "check": "Confirmation card appears when show_confirmation_card=true", "verified": false},
+    {"category": "Frontend", "check": "Message input disabled during loading and confirmation states", "verified": false},
+    {"category": "Security", "check": "account_id never sourced from LLM output or request body", "verified": false},
+    {"category": "Security", "check": "Cross-account query returns empty, not foreign data", "verified": false},
+    {"category": "Security", "check": "GOOGLE_API_KEY and JWT_SECRET only in environment, not source code", "verified": false},
+    {"category": "Security", "check": "CORS restricted to frontend origins only", "verified": false},
+    {"category": "Scenarios", "check": "ORD-1001 (Northstar BOOKED): answer is no fee citing Agreement §2, NOT INR 250", "verified": false},
+    {"category": "Scenarios", "check": "ORD-2002 (LumenWorks 4.5hr late): answer is INR 300 credit citing Agreement §3", "verified": false},
+    {"category": "Scenarios", "check": "TKT-450 trap: system cites Northstar Agreement, ignores old incorrect ticket", "verified": false},
+    {"category": "Scenarios", "check": "TKT-501 Northstar P1: answer escalates with 15min SLA per Agreement §1", "verified": false},
+    {"category": "Testing", "check": "Resolver unit tests pass", "verified": false},
+    {"category": "Testing", "check": "API endpoint tests pass", "verified": false},
+    {"category": "Testing", "check": "Account isolation unit tests pass", "verified": false},
+    {"category": "Deployment", "check": "Backend accessible at public Render URL", "verified": false},
+    {"category": "Deployment", "check": "Frontend accessible at public Vercel URL", "verified": false},
+    {"category": "Deployment", "check": "Full ORD-1001 multi-step flow works on hosted URLs", "verified": false},
+    {"category": "Documentation", "check": "README contains local setup and run instructions", "verified": false},
+    {"category": "Documentation", "check": "README documents required environment variables", "verified": false},
+    {"category": "Documentation", "check": "Architecture decision for trust mechanism explained", "verified": false}
+  ]
+}
