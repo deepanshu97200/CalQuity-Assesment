@@ -1,27 +1,38 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-import logging
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from app.db.sqlite_db import init_db
+from app.db.chroma_db import get_collection
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Initializing application lifespan...")
-    # TODO: init_sqlite_db() and warm_chroma() will go here
+    # Initialize SQLite tables
+    print("Initializing SQLite database...")
+    init_db()
+    
+    # Warm up ChromaDB connection
+    print("Warming up ChromaDB connection...")
+    collection = get_collection()
+    chunk_count = collection.count()
+    if chunk_count == 0:
+        print("WARNING: ChromaDB is empty. Please run ingest_pdfs.py")
+    else:
+        print(f"ChromaDB ready with {chunk_count} chunks.")
+        
     yield
-    logger.info("Application shutting down...")
+    print("Shutting down...")
 
-app = FastAPI(lifespan=lifespan, title="ParcelPilot Chatbot API")
+app = FastAPI(lifespan=lifespan, title="ParcelPilot Chat API")
 
+# Configure CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "https://*.vercel.app"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.get("/")
-def read_root():
+@app.get("/health")
+def health_check():
     return {"status": "ok"}
