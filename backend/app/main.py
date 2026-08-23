@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.db.sqlite_db import init_db
 from app.db.chroma_db import get_collection
+from app.api import auth, chat, actions
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -36,3 +37,7 @@ app.add_middleware(
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
+app.include_router(chat.router, prefix="/api", tags=["chat"])
+app.include_router(actions.router, prefix="/api/actions", tags=["actions"])
