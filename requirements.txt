@@ -3,6 +3,8 @@ uvicorn[standard]
 langchain
 langchain-google-genai
 langchain-community
+langchain-huggingface
+langchain-ollama
 chromadb
 sentence-transformers
 pandas
